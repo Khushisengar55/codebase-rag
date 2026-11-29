@@ -1,0 +1,38 @@
+"""API router for repository ingestion and real-time progress tracking."""
+
+from fastapi import APIRouter, HTTPException
+
+from app.schemas import IngestRequest, IngestionStatusResponse, IngestionSummary
+from app.services.ingestor import (
+    DuplicateIngestionError,
+    get_ingestion_status,
+    schedule_ingestion,
+)
+
+router = APIRouter(prefix="/api", tags=["ingestion"])
+
+
+@router.post("/ingest", response_model=IngestionSummary)
+def ingest_repo(request: IngestRequest) -> IngestionSummary:
+    """Validate a public GitHub URL and schedule background ingestion + indexing.
+
+    Returns quickly with a `repo_id` that can be polled via
+    `GET /api/ingest/{repo_id}/status`.
+    """
+    try:
+        return schedule_ingestion(request.repo_url, auto_index=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except DuplicateIngestionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to schedule ingestion: {exc}")
+
+
+@router.get("/ingest/{repo_id}/status", response_model=IngestionStatusResponse)
+def ingest_status(repo_id: str) -> IngestionStatusResponse:
+    """Return real-time stage and percentage progress for an ingestion job."""
+    status = get_ingestion_status(repo_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail=f"Ingestion job '{repo_id}' not found.")
+    return status
