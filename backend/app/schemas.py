@@ -1,0 +1,142 @@
+"""Pydantic models for API request and response schemas."""
+
+from pydantic import BaseModel, Field
+
+
+# ---------------------------------------------------------------------------
+# Ingestion schemas
+# ---------------------------------------------------------------------------
+
+class IngestRequest(BaseModel):
+    """Request body for POST /api/ingest."""
+
+    repo_url: str = Field(
+        ...,
+        description="Public GitHub HTTPS repository URL to ingest.",
+        examples=["https://github.com/user/repo.git"],
+    )
+
+
+class IngestionSummary(BaseModel):
+    """Response body returned after repository ingestion and indexing."""
+
+    repo_id: str = Field(..., description="Unique identifier for this ingestion.")
+    repo_url: str = Field(..., description="The ingested repository URL.")
+    total_files_discovered: int = Field(0, description="Total files found in the repository.")
+    supported_files: int = Field(0, description="Files matching the source-code allowlist.")
+    ignored_files: int = Field(0, description="Files skipped (wrong extension, too large, etc.).")
+    files_processed: int = Field(0, description="Files successfully read and stored.")
+    language_counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="Count of processed files per detected language.",
+    )
+    status: str = Field("pending", description="Overall / ingestion status: pending | completed | failed.")
+    ingestion_status: str = Field("pending", description="Repository ingestion status: pending | completed | failed.")
+    indexing_status: str = Field("skipped", description="Vector indexing status: pending | completed | failed | skipped.")
+    total_chunks: int = Field(0, description="Total semantic code chunks generated.")
+    indexed_chunks: int = Field(0, description="Total code chunks successfully indexed in ChromaDB.")
+    indexing_error: str | None = Field(None, description="Error message if vector indexing failed.")
+    error: str | None = Field(None, description="Error message if repository ingestion failed.")
+
+
+class IngestionStatusResponse(BaseModel):
+    """Real-time progress status for a background ingestion job."""
+
+    repo_id: str = Field(..., description="Unique repository/job identifier.")
+    repo_url: str = Field(..., description="The repository URL being ingested.")
+    current_stage: str = Field(
+        "queued",
+        description="Current stage: queued | cloning | scanning | parsing | embedding | indexing | completed | failed.",
+    )
+    status: str = Field(
+        "queued",
+        description="Job status: queued | running | completed | failed.",
+    )
+    progress_percentage: float = Field(0.0, ge=0.0, le=100.0, description="Monotonic completion percentage.")
+    processed_files: int = Field(0, description="Number of files processed so far.")
+    total_files: int = Field(0, description="Total files discovered/to process.")
+    processed_chunks: int = Field(0, description="Number of chunks embedded/processed so far.")
+    total_chunks: int = Field(0, description="Total code chunks generated.")
+    indexed_chunks: int = Field(0, description="Total code chunks persisted in ChromaDB.")
+    error_message: str | None = Field(None, description="Error message if ingestion or indexing failed.")
+    started_at: str | None = Field(None, description="UTC ISO-8601 timestamp when job was scheduled.")
+    completed_at: str | None = Field(None, description="UTC ISO-8601 timestamp when job finished.")
+    summary: IngestionSummary | None = Field(None, description="Final summary once completed.")
+
+
+class ProcessedFile(BaseModel):
+    """A single source file extracted during ingestion."""
+
+    file_path: str = Field(..., description="Normalized relative path within the repository.")
+    content: str = Field(..., description="Raw source-code content of the file.")
+    language: str = Field(..., description="Detected programming language.")
+    size_bytes: int = Field(..., description="File size in bytes.")
+    start_line: int = Field(1, description="Starting line number (always 1 for full files).")
+    end_line: int = Field(..., description="Ending line number.")
+
+
+# ---------------------------------------------------------------------------
+# Chunking and Vector Storage schemas
+# ---------------------------------------------------------------------------
+
+class CodeChunk(BaseModel):
+    """A semantic chunk of source code with precise location metadata."""
+
+    chunk_id: str = Field(..., description="Unique chunk identifier.")
+    repo_id: str = Field(..., description="Associated repository identifier.")
+    file_path: str = Field(..., description="Normalized relative path within the repository.")
+    language: str = Field(..., description="Programming or markup language.")
+    symbol_name: str | None = Field(None, description="Name of the function, class, method, or symbol.")
+    symbol_type: str = Field("block", description="Type of symbol: function, async_function, class, method, or block.")
+    start_line: int = Field(..., description="1-based starting line number in the source file.")
+    end_line: int = Field(..., description="1-based ending line number in the source file.")
+    content: str = Field(..., description="Source code text of this chunk.")
+
+
+class RetrievedChunk(BaseModel):
+    """A code chunk retrieved from vector search with similarity distance."""
+
+    chunk_id: str = Field(..., description="Unique chunk identifier.")
+    repo_id: str = Field(..., description="Associated repository identifier.")
+    file_path: str = Field(..., description="Normalized relative path within the repository.")
+    language: str = Field(..., description="Programming or markup language.")
+    symbol_name: str | None = Field(None, description="Name of the function, class, method, or symbol.")
+    symbol_type: str = Field("block", description="Type of symbol: function, async_function, class, method, or block.")
+    start_line: int = Field(..., description="1-based starting line number in the source file.")
+    end_line: int = Field(..., description="1-based ending line number in the source file.")
+    content: str = Field(..., description="Source code text of this chunk.")
+    distance: float | None = Field(None, description="Vector search distance (lower = more similar).")
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 RAG Chat and Citation schemas
+# ---------------------------------------------------------------------------
+
+class Citation(BaseModel):
+    """A verified source code citation extracted from retrieved context."""
+
+    citation_id: int = Field(..., description="1-based citation index (e.g. 1 for [Source 1]).")
+    file_path: str = Field(..., description="Normalized relative path of the source file.")
+    start_line: int = Field(..., description="1-based starting line number in source file.")
+    end_line: int = Field(..., description="1-based ending line number in source file.")
+    symbol_name: str | None = Field(None, description="Name of the function, class, or symbol.")
+    symbol_type: str = Field("block", description="Type of symbol: function, class, method, module, block.")
+    chunk_id: str = Field(..., description="Unique chunk identifier from ChromaDB.")
+    snippet: str = Field(..., description="Source code snippet for this citation.")
+
+
+class ChatRequest(BaseModel):
+    """Request body for POST /api/chat."""
+
+    repo_id: str = Field(..., description="Target repository ID to query.")
+    question: str = Field(..., description="Natural language question about the codebase.")
+    top_k: int = Field(5, ge=1, le=20, description="Maximum number of code chunks to retrieve.")
+
+
+class ChatResponse(BaseModel):
+    """Response body returned from POST /api/chat."""
+
+    answer: str = Field(..., description="Grounded answer to the question.")
+    citations: list[Citation] = Field(default_factory=list, description="Verified source code citations.")
+    retrieved_chunks_count: int = Field(0, description="Total relevant code chunks retrieved from ChromaDB.")
+    repo_id: str = Field(..., description="Target repository ID.")
