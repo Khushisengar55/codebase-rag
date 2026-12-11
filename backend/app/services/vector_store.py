@@ -45,6 +45,17 @@ class ChromaVectorStore:
         self._collection_name = collection_name or settings.chroma_collection_name
         self._client: ClientAPI = client or self._init_client()
         self._collection: Collection = self._get_or_create_collection()
+        self._repo_versions: dict[str, int] = {}
+
+    def _bump_repo_version(self, repo_id: str) -> None:
+        """Increment local mutation version and invalidate cached BM25 index for repo_id."""
+        self._repo_versions[repo_id] = self._repo_versions.get(repo_id, 0) + 1
+        try:
+            from app.services.pipeline import invalidate_bm25_cache
+
+            invalidate_bm25_cache(repo_id, self._collection_name)
+        except Exception:
+            pass
 
     def _init_client(self) -> ClientAPI:
         """Initialize a persistent ChromaDB client."""
@@ -136,6 +147,10 @@ class ChromaVectorStore:
             )
             total_upserted += len(ids)
 
+        if total_upserted > 0:
+            for rid in {c.repo_id for c in chunks}:
+                self._bump_repo_version(rid)
+
         return total_upserted
 
     def query(
@@ -201,6 +216,7 @@ class ChromaVectorStore:
         ids = existing.get("ids", [])
         if ids:
             self._collection.delete(ids=ids)
+            self._bump_repo_version(repo_id)
             return len(ids)
         return 0
 
