@@ -47,6 +47,10 @@ class Settings:
     csv_max_lines: int = int(os.getenv("CSV_MAX_LINES", "50"))
     xml_max_file_size_bytes: int = int(os.getenv("XML_MAX_FILE_SIZE_BYTES", "51200"))
 
+    # Hybrid Search & RRF Configuration
+    hybrid_rrf_k: int = int(os.getenv("HYBRID_RRF_K", "60"))
+    default_search_mode: str = os.getenv("DEFAULT_SEARCH_MODE", "hybrid")
+
     @property
     def active_collection_name(self) -> str:
         """Return the ChromaDB collection name for local embeddings."""

@@ -1,5 +1,7 @@
 """Pydantic models for API request and response schemas."""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -131,6 +133,10 @@ class ChatRequest(BaseModel):
     repo_id: str = Field(..., description="Target repository ID to query.")
     question: str = Field(..., description="Natural language question about the codebase.")
     top_k: int = Field(5, ge=1, le=20, description="Maximum number of code chunks to retrieve.")
+    search_mode: Literal["hybrid", "semantic"] | None = Field(
+        None,
+        description="Retrieval mode: 'hybrid' (BM25 + dense RRF) or 'semantic' (dense vector only).",
+    )
 
 
 class ChatResponse(BaseModel):
