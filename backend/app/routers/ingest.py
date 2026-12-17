@@ -7,6 +7,8 @@ from app.schemas import RepoAnalyticsResponse
 from app.services.analytics import compute_repository_analytics
 from app.schemas import RepoGraphResponse
 from app.services.dependency_graph import build_dependency_graph
+from app.schemas import ImpactAnalysisRequest, ImpactAnalysisResponse
+from app.services.impact_analysis import analyze_change_impact
 from app.services.ingestor import (
     DuplicateIngestionError,
     get_ingestion_status,
@@ -60,3 +62,17 @@ def get_repo_graph(repo_id: str) -> RepoGraphResponse:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to build dependency graph: {exc}")
+
+@router.post("/analyze/impact", response_model=ImpactAnalysisResponse)
+def analyze_impact_endpoint(request: ImpactAnalysisRequest) -> ImpactAnalysisResponse:
+    """Analyze direct and indirect downstream impact of changing repository files."""
+    try:
+        return analyze_change_impact(
+            repo_id=request.repo_id,
+            changed_files=request.changed_files,
+            changed_symbols=request.changed_symbols,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to analyze change impact: {exc}")

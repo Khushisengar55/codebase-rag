@@ -277,3 +277,60 @@ class RepoGraphResponse(BaseModel):
     summary: GraphSummary = Field(default_factory=GraphSummary)
     circular_dependencies: list[list[str]] = Field(default_factory=list)
     unresolved_imports: list[UnresolvedImport] = Field(default_factory=list)
+
+# ---------------------------------------------------------------------------
+# Change Impact Analysis schemas
+# ---------------------------------------------------------------------------
+
+class ImpactAnalysisRequest(BaseModel):
+    """Request body for POST /api/analyze/impact."""
+
+    repo_id: str = Field(..., description="Target repository ID.")
+    changed_files: list[str] = Field(
+        ...,
+        min_length=1,
+        description="Relative file paths modified or proposed for change.",
+    )
+    changed_symbols: list[str] | None = Field(
+        None,
+        description="Optional symbol names (functions, classes, methods) modified.",
+    )
+
+
+class ImpactedFileItem(BaseModel):
+    """A single file affected by the proposed change."""
+
+    file_path: str
+    depth: int
+    dependency_path: list[str] = Field(default_factory=list)
+    matched_symbols: list[str] = Field(default_factory=list)
+    evidence_type: Literal["confirmed_dependency", "confirmed_dependency_and_symbol"] = "confirmed_dependency"
+
+
+class ImpactSummary(BaseModel):
+    """Explainable summary metrics for change impact analysis."""
+
+    analyzed_files_count: int = 0
+    unknown_files_count: int = 0
+    direct_count: int = 0
+    indirect_count: int = 0
+    total_affected_files: int = 0
+    affected_tests_count: int = 0
+    max_dependency_depth: int = 0
+    classification_rationale: str = ""
+
+
+class ImpactAnalysisResponse(BaseModel):
+    """Response body for POST /api/analyze/impact."""
+
+    repository_id: str
+    analyzed_files: list[str] = Field(default_factory=list)
+    unknown_files: list[str] = Field(default_factory=list)
+    directly_affected_files: list[ImpactedFileItem] = Field(default_factory=list)
+    indirectly_affected_files: list[ImpactedFileItem] = Field(default_factory=list)
+    affected_tests: list[str] = Field(default_factory=list)
+    impact_level: Literal["low", "medium", "high"] = "low"
+    dependency_paths: dict[str, list[str]] = Field(default_factory=dict)
+    potential_semantic_references: list[str] = Field(default_factory=list)
+    summary: ImpactSummary = Field(default_factory=ImpactSummary)
+    limitations: list[str] = Field(default_factory=list)
