@@ -414,3 +414,71 @@ class EvalTelemetryMetricsResponse(BaseModel):
     insufficient_evidence_rate: float = 0.0
     search_mode_breakdown: dict[str, int] = Field(default_factory=dict)
     recent_records: list[dict] = Field(default_factory=list)
+
+# ---------------------------------------------------------------------------
+# AI Code Review schemas
+# ---------------------------------------------------------------------------
+
+ReviewCategory = Literal[
+    "security_vulnerabilities",
+    "potential_bugs",
+    "performance_issues",
+    "code_quality_and_maintainability",
+    "complexity_and_anti_patterns",
+    "data_and_error_handling",
+]
+
+ReviewSeverity = Literal["critical", "high", "medium", "low", "informational"]
+ReviewConfidence = Literal["confirmed", "likely", "potential"]
+
+
+class CodeReviewRequest(BaseModel):
+    """Request body for POST /api/analyze/review."""
+
+    repo_id: str = Field(..., min_length=1, description="Target repository ID.")
+    file_path: str | None = Field(
+        None,
+        description="Optional specific relative file path to review.",
+    )
+    categories: list[ReviewCategory] | None = Field(
+        None,
+        description="Optional list of review categories to focus on.",
+    )
+    max_findings: int = Field(
+        10,
+        ge=1,
+        le=25,
+        description="Maximum number of findings to return.",
+    )
+
+
+class CodeReviewFinding(BaseModel):
+    """A single evidence-backed code review finding."""
+
+    finding_id: str
+    category: ReviewCategory
+    severity: ReviewSeverity
+    title: str
+    description: str
+    file_path: str
+    start_line: int | None = None
+    end_line: int | None = None
+    code_evidence: str
+    explanation: str
+    recommended_remediation: str
+    confidence: ReviewConfidence = "potential"
+    citation: Citation
+
+
+class CodeReviewResponse(BaseModel):
+    """Response body for POST /api/analyze/review."""
+
+    repository_id: str
+    review_scope: Literal["full_repository", "partial_repository", "file", "partial_file", "empty"]
+    analyzed_files: list[str] = Field(default_factory=list)
+    findings: list[CodeReviewFinding] = Field(default_factory=list)
+    severity_summary: dict[str, int] = Field(default_factory=dict)
+    category_summary: dict[str, int] = Field(default_factory=dict)
+    insufficient_evidence: bool = False
+    limitations: list[str] = Field(default_factory=list)
+    execution_metadata: dict[str, str | int | float] = Field(default_factory=dict)

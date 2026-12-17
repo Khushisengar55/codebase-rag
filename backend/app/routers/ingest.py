@@ -11,6 +11,9 @@ from app.schemas import ImpactAnalysisRequest, ImpactAnalysisResponse
 from app.schemas import EvalRunRequest, EvalRunResponse, EvalTelemetryMetricsResponse
 from app.services.impact_analysis import analyze_change_impact
 from app.services.evaluator import load_telemetry_metrics, run_retrieval_evaluation
+from app.schemas import CodeReviewRequest, CodeReviewResponse
+from app.services.code_review import run_code_review
+from app.services.rag import sanitize_error_message
 from app.services.ingestor import (
     DuplicateIngestionError,
     get_ingestion_status,
@@ -102,3 +105,28 @@ def run_eval_endpoint(request: EvalRunRequest) -> EvalRunResponse:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to run evaluation: {exc}")
+
+@router.post("/analyze/review", response_model=CodeReviewResponse)
+def analyze_review_endpoint(request: CodeReviewRequest) -> CodeReviewResponse:
+    """Perform an evidence-backed AI code review over indexed repository code."""
+    try:
+        return run_code_review(
+            repo_id=request.repo_id,
+            file_path=request.file_path,
+            categories=request.categories,
+            max_findings=request.max_findings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raw_err = str(exc)
+        lower_err = raw_err.lower()
+        if any(m in lower_err for m in ("504", "deadline_exceeded", "timed out", "timeout")):
+            raise HTTPException(status_code=504, detail="Code review generation timed out. Please try again.")
+        if any(m in lower_err for m in ("503", "unavailable", "high demand", "overloaded")):
+            raise HTTPException(status_code=503, detail="The AI model is currently unavailable or overloaded. Please try again.")
+        if any(m in lower_err for m in ("429", "resource_exhausted", "quota", "rate limit")):
+            raise HTTPException(status_code=429, detail="API rate limit or quota exceeded. Please wait before retrying.")
+        raise HTTPException(status_code=500, detail=sanitize_error_message(raw_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to run code review: {sanitize_error_message(exc)}")

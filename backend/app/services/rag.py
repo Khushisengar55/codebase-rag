@@ -302,12 +302,17 @@ class RAGService:
         cleaned_answer = re.sub(r"  +", " ", cleaned_answer)
         return cleaned_answer, valid_citations
 
-    def _call_generation_once(self, client: Any, prompt: str) -> str:
+    def _call_generation_once(
+        self,
+        client: Any,
+        prompt: str,
+        system_instruction: str | None = None,
+    ) -> str:
         """Execute a single generation request against GroqCloud."""
         response = client.chat.completions.create(
             model=self._model,
             messages=[
-                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "system", "content": system_instruction or SYSTEM_INSTRUCTION},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.1,
@@ -317,7 +322,12 @@ class RAGService:
             return getattr(choices[0].message, "content", "") or ""
         return ""
 
-    def _generate_with_retry(self, client: Any, prompt: str) -> tuple[str, int, float, float]:
+    def _generate_with_retry(
+        self,
+        client: Any,
+        prompt: str,
+        system_instruction: str | None = None,
+    ) -> tuple[str, int, float, float]:
         """Call Groq generation with bounded retries, timeout, and exponential backoff."""
         last_exception: Exception | None = None
         total_gen_duration = 0.0
@@ -326,7 +336,9 @@ class RAGService:
         for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
             t_call_start = time.perf_counter()
             try:
-                raw_text = self._call_generation_once(client, prompt)
+                raw_text = self._call_generation_once(
+                    client, prompt, system_instruction=system_instruction
+                )
                 total_gen_duration += (time.perf_counter() - t_call_start)
                 return raw_text, attempt, total_gen_duration, total_retry_wait_duration
             except Exception as exc:
