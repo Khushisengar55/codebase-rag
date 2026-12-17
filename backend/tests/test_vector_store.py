@@ -352,3 +352,346 @@ class TestPipelineIntegration:
         store = ChromaVectorStore(persist_dir=tmp_path / "chroma", collection_name="test_col")
         assert search_codebase("", "repo_123", vector_store=store) == []
         assert search_codebase("   ", "repo_123", vector_store=store) == []
+
+
+class TestHybridSearch:
+    """Tests for BM25, RRF, exact-match boosting, LRU cache, and compatibility."""
+
+    @staticmethod
+    def _chunk(
+        chunk_id: str,
+        repo_id: str,
+        file_path: str,
+        content: str,
+        symbol_name: str | None = None,
+        symbol_type: str = "function",
+        distance: float | None = 0.5,
+    ):
+        from app.schemas import RetrievedChunk
+
+        return RetrievedChunk(
+            chunk_id=chunk_id,
+            repo_id=repo_id,
+            file_path=file_path,
+            language="Python",
+            symbol_name=symbol_name,
+            symbol_type=symbol_type,
+            start_line=1,
+            end_line=10,
+            content=content,
+            distance=distance,
+        )
+
+    def test_tokenizer_preserves_snake_and_camel_case(self):
+        from app.services.pipeline import tokenize_code
+
+        snake_tokens = tokenize_code("def fetch_user_profile_by_id(): pass")
+        assert "fetch_user_profile_by_id" in snake_tokens
+        assert "fetch" in snake_tokens
+        assert "profile" in snake_tokens
+
+        camel_tokens = tokenize_code("class LocalEmbeddingService: def getUserById(): pass")
+        assert "localembeddingservice" in camel_tokens
+        assert "local" in camel_tokens
+        assert "embedding" in camel_tokens
+        assert "service" in camel_tokens
+        assert "getuserbyid" in camel_tokens
+        assert "user" in camel_tokens
+
+    def test_bm25_accuracy_and_identifier_matching(self):
+        from app.services.pipeline import BM25Index
+
+        c1 = self._chunk("c1", "r1", "auth/users.py", "def get_user_by_id(uid): return db[uid]", "get_user_by_id")
+        c2 = self._chunk("c2", "r1", "ml/knn.py", "class KNeighborsClassifier:\n    def fit(self, X, y): pass", "KNeighborsClassifier", "class")
+        c3 = self._chunk("c3", "r1", "utils/text.py", "def normalizeTextBuffer(s): return s.strip()", "normalizeTextBuffer")
+
+        index = BM25Index([c1, c2, c3])
+        assert index.search("get_user_by_id", top_k=2)[0].chunk_id == "c1"
+        assert index.search("KNeighborsClassifier", top_k=2)[0].chunk_id == "c2"
+        assert index.search("normalizeTextBuffer", top_k=2)[0].chunk_id == "c3"
+        assert index.search("auth/users.py", top_k=2)[0].chunk_id == "c1"
+
+    def test_rrf_deduplication_and_exact_symbol_boost(self):
+        from app.services.pipeline import reciprocal_rank_fusion
+
+        c_exact = self._chunk("c1", "r1", "ml/knn.py", "class KNN:\n    pass", symbol_name="KNN", symbol_type="class", distance=0.45)
+        c_other = self._chunk("c2", "r1", "ml/train.py", "def train_model(): pass", symbol_name="train_model", distance=0.20)
+        c_dup = self._chunk("c1", "r1", "ml/knn.py", "class KNN:\n    pass", symbol_name="KNN", symbol_type="class", distance=None)
+
+        fused = reciprocal_rank_fusion(
+            dense_results=[c_other, c_exact],
+            bm25_results=[c_dup, c_other],
+            query="Where is KNN implemented?",
+            top_k=5,
+            rrf_k=60,
+        )
+        assert [c.chunk_id for c in fused] == ["c1", "c2"]
+
+    def test_hybrid_search_repo_isolation_and_empty_repo(self):
+        from app.services.pipeline import clear_bm25_cache
+
+        clear_bm25_cache()
+
+        class FakeEmbedder:
+            def embed_query(self, q: str) -> list[float]:
+                return [0.1, 0.2, 0.3]
+
+        class FakeStore:
+            collection_name = "fake_col"
+
+            def __init__(self):
+                self.data = {
+                    "repo_a": [self._chunk("a1", "repo_a", "a.py", "def alpha_func(): pass", "alpha_func", distance=0.1)],
+                    "repo_b": [self._chunk("b1", "repo_b", "b.py", "def alpha_func(): pass", "alpha_func", distance=0.1)],
+                    "empty_repo": [],
+                }
+
+            _chunk = staticmethod(TestHybridSearch._chunk)
+
+            def count(self, repo_id: str | None = None) -> int:
+                return len(self.data.get(repo_id or "", []))
+
+            def query(self, query_embedding, repo_id: str, top_k: int = 5):
+                return self.data.get(repo_id, [])[:top_k]
+
+            def get_repo_chunks(self, repo_id: str):
+                return self.data.get(repo_id, [])
+
+        store = FakeStore()
+        emb = FakeEmbedder()
+
+        res_a = search_codebase("alpha_func", "repo_a", top_k=5, embedding_service=emb, vector_store=store)
+        assert len(res_a) == 1
+        assert all(r.repo_id == "repo_a" for r in res_a)
+
+        res_empty = search_codebase("alpha_func", "empty_repo", top_k=5, embedding_service=emb, vector_store=store)
+        assert res_empty == []
+
+    def test_bm25_lru_cache_eviction_max_3(self):
+        from app.services.pipeline import clear_bm25_cache, get_bm25_cache_keys
+
+        clear_bm25_cache()
+
+        class FakeEmbedder:
+            def embed_query(self, q: str) -> list[float]:
+                return [0.1, 0.2]
+
+        class FakeStore:
+            collection_name = "cache_col"
+
+            def count(self, repo_id: str | None = None) -> int:
+                return 1
+
+            def query(self, query_embedding, repo_id: str, top_k: int = 5):
+                return [TestHybridSearch._chunk(f"{repo_id}_1", repo_id, "m.py", "def fn(): pass", "fn")]
+
+            def get_repo_chunks(self, repo_id: str):
+                return [TestHybridSearch._chunk(f"{repo_id}_1", repo_id, "m.py", "def fn(): pass", "fn")]
+
+        store = FakeStore()
+        emb = FakeEmbedder()
+
+        for rid in ("r1", "r2", "r3"):
+            search_codebase("fn", rid, embedding_service=emb, vector_store=store)
+        assert get_bm25_cache_keys() == ["cache_col:r1", "cache_col:r2", "cache_col:r3"]
+
+        # Touch r1 so r2 becomes LRU, then insert r4 -> r2 should be evicted
+        search_codebase("fn", "r1", embedding_service=emb, vector_store=store)
+        search_codebase("fn", "r4", embedding_service=emb, vector_store=store)
+        keys = get_bm25_cache_keys()
+        assert len(keys) == 3
+        assert "cache_col:r2" not in keys
+        assert keys == ["cache_col:r3", "cache_col:r1", "cache_col:r4"]
+
+    def test_semantic_mode_and_chat_request_backward_compatibility(self, monkeypatch):
+        from unittest.mock import MagicMock
+        from app.routers.chat import chat_endpoint
+        from app.schemas import ChatRequest, ChatResponse
+
+        class FakeEmbedder:
+            def embed_query(self, q: str) -> list[float]:
+                return [0.1, 0.2]
+
+        class FakeStore:
+            collection_name = "compat_col"
+
+            def __init__(self):
+                self.get_repo_chunks_called = False
+
+            def query(self, query_embedding, repo_id: str, top_k: int = 5):
+                return [TestHybridSearch._chunk("s1", repo_id, "s.py", "def sem(): pass", "sem")]
+
+            def get_repo_chunks(self, repo_id: str):
+                self.get_repo_chunks_called = True
+                return []
+
+        store = FakeStore()
+        res = search_codebase(
+            "sem",
+            "r1",
+            top_k=5,
+            embedding_service=FakeEmbedder(),
+            vector_store=store,
+            search_mode="semantic",
+        )
+        assert len(res) == 1
+        assert store.get_repo_chunks_called is False
+
+        # Verify ChatRequest works without search_mode (backward compatible) and with search_mode
+        req_legacy = ChatRequest(repo_id="r1", question="What is sem?")
+        assert req_legacy.search_mode is None
+
+        mock_rag = MagicMock()
+        mock_rag.answer_question.return_value = ChatResponse(
+            answer="ok", citations=[], retrieved_chunks_count=1, repo_id="r1"
+        )
+        monkeypatch.setattr("app.routers.chat.get_rag_service", lambda: mock_rag)
+
+        out1 = chat_endpoint(req_legacy)
+        assert out1.answer == "ok"
+
+        req_hybrid = ChatRequest(repo_id="r1", question="What is sem?", search_mode="hybrid")
+        out2 = chat_endpoint(req_hybrid)
+        assert out2.answer == "ok"
+
+    def test_same_count_content_update_invalidates_bm25_cache(self, tmp_path: Path):
+        from app.schemas import CodeChunk
+        from app.services.pipeline import clear_bm25_cache
+
+        clear_bm25_cache()
+        store = ChromaVectorStore(persist_dir=tmp_path / "chroma_inv", collection_name="inv_col")
+
+        class DummyEmb:
+            def embed_query(self, q: str) -> list[float]:
+                return [0.1, 0.2, 0.3]
+
+        c_old = CodeChunk(
+            chunk_id="same_id_1",
+            repo_id="repo_upd",
+            file_path="mod.py",
+            language="Python",
+            symbol_name="legacy_token_alpha",
+            symbol_type="function",
+            start_line=1,
+            end_line=2,
+            content="def legacy_token_alpha(): return 1",
+        )
+        store.upsert_chunks([c_old], [[0.1, 0.2, 0.3]])
+        emb = DummyEmb()
+
+        res1 = search_codebase("legacy_token_alpha", "repo_upd", embedding_service=emb, vector_store=store)
+        assert len(res1) == 1
+        assert "legacy_token_alpha" in res1[0].content
+
+        # Update content in-place with the exact same chunk count (1 chunk)
+        c_new = CodeChunk(
+            chunk_id="same_id_1",
+            repo_id="repo_upd",
+            file_path="mod.py",
+            language="Python",
+            symbol_name="refactored_token_beta",
+            symbol_type="function",
+            start_line=1,
+            end_line=2,
+            content="def refactored_token_beta(): return 2",
+        )
+        store.upsert_chunks([c_new], [[0.1, 0.2, 0.3]])
+
+        res2 = search_codebase("refactored_token_beta", "repo_upd", embedding_service=emb, vector_store=store)
+        assert len(res2) == 1
+        assert "refactored_token_beta" in res2[0].content
+
+    def test_concurrent_uncached_queries_trigger_single_bm25_build(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+        from app.services.pipeline import clear_bm25_cache
+
+        clear_bm25_cache()
+
+        class CountingEmbedder:
+            def embed_query(self, q: str) -> list[float]:
+                return [0.1, 0.2]
+
+        class CountingStore:
+            collection_name = "concurrent_col"
+
+            def __init__(self):
+                self.build_calls = 0
+                self._lock = threading.Lock()
+
+            def count(self, repo_id: str | None = None) -> int:
+                return 1
+
+            def query(self, query_embedding, repo_id: str, top_k: int = 5):
+                return [TestHybridSearch._chunk("cc1", repo_id, "m.py", "def concurrent_fn(): pass", "concurrent_fn")]
+
+            def get_repo_chunks(self, repo_id: str):
+                with self._lock:
+                    self.build_calls += 1
+                time.sleep(0.05)
+                return [TestHybridSearch._chunk("cc1", repo_id, "m.py", "def concurrent_fn(): pass", "concurrent_fn")]
+
+        store = CountingStore()
+        emb = CountingEmbedder()
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(
+                pool.map(
+                    lambda _: search_codebase("concurrent_fn", "repo_conc", embedding_service=emb, vector_store=store),
+                    range(6),
+                )
+            )
+
+        assert all(len(r) == 1 for r in results)
+        assert store.build_calls == 1
+
+    def test_short_symbol_names_do_not_get_false_positive_boost(self):
+        from app.services.pipeline import _compute_exact_match_boost
+
+        c_short = self._chunk("s1", "r1", "app/services/helper.py", "def id(): pass", symbol_name="id")
+        c_fn = self._chunk("s2", "r1", "app/services/helper.py", "def fn(): pass", symbol_name="fn")
+        c_exact = self._chunk("s3", "r1", "app/services/auth.py", "def identifier(): pass", symbol_name="identifier")
+
+        # Querying "identifier" in "services" must NOT boost short symbol "id" or dir "services"
+        assert _compute_exact_match_boost(c_short, ["identifier", "services"]) == 0.0
+        assert _compute_exact_match_boost(c_fn, ["config_fn_helper", "app"]) == 0.0
+        assert _compute_exact_match_boost(c_exact, ["identifier"]) == 0.025
+        # Legitimate exact short symbol query still gets exact boost
+        assert _compute_exact_match_boost(c_short, ["id"]) == 0.025
+
+    def test_zero_bm25_hits_still_returns_dense_results(self):
+        from app.services.pipeline import clear_bm25_cache
+
+        clear_bm25_cache()
+
+        class FakeEmbedder:
+            def embed_query(self, q: str) -> list[float]:
+                return [0.1, 0.2]
+
+        class FakeStore:
+            collection_name = "zero_bm25_col"
+
+            def count(self, repo_id: str | None = None) -> int:
+                return 1
+
+            def query(self, query_embedding, repo_id: str, top_k: int = 5):
+                return [TestHybridSearch._chunk("d1", repo_id, "auth.py", "def verify_jwt_token(): pass", "verify_jwt_token", distance=0.12)]
+
+            def get_repo_chunks(self, repo_id: str):
+                return [TestHybridSearch._chunk("d1", repo_id, "auth.py", "def verify_jwt_token(): pass", "verify_jwt_token")]
+
+        # Query has zero lexical overlap with "verify_jwt_token"
+        res = search_codebase(
+            "authentication middleware",
+            "r_zero",
+            top_k=5,
+            embedding_service=FakeEmbedder(),
+            vector_store=FakeStore(),
+        )
+        assert len(res) == 1
+        assert res[0].chunk_id == "d1"
+
+    def test_invalid_search_mode_raises_value_error(self):
+        with pytest.raises(ValueError, match="Unsupported search_mode"):
+            search_codebase("anything", "r1", search_mode="invalid_mode")
