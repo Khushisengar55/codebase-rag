@@ -8,7 +8,9 @@ from app.services.analytics import compute_repository_analytics
 from app.schemas import RepoGraphResponse
 from app.services.dependency_graph import build_dependency_graph
 from app.schemas import ImpactAnalysisRequest, ImpactAnalysisResponse
+from app.schemas import EvalRunRequest, EvalRunResponse, EvalTelemetryMetricsResponse
 from app.services.impact_analysis import analyze_change_impact
+from app.services.evaluator import load_telemetry_metrics, run_retrieval_evaluation
 from app.services.ingestor import (
     DuplicateIngestionError,
     get_ingestion_status,
@@ -76,3 +78,27 @@ def analyze_impact_endpoint(request: ImpactAnalysisRequest) -> ImpactAnalysisRes
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to analyze change impact: {exc}")
+
+@router.get("/eval/metrics", response_model=EvalTelemetryMetricsResponse)
+def get_eval_metrics(repo_id: str | None = None) -> EvalTelemetryMetricsResponse:
+    """Return aggregated runtime RAG telemetry metrics (latency, citation coverage, insufficient evidence)."""
+    try:
+        return load_telemetry_metrics(repo_id=repo_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load evaluation metrics: {exc}")
+
+
+@router.post("/eval/run", response_model=EvalRunResponse)
+def run_eval_endpoint(request: EvalRunRequest) -> EvalRunResponse:
+    """Execute retrieval evaluation (Precision@K, Recall@K, MRR) against a labeled dataset."""
+    try:
+        return run_retrieval_evaluation(
+            repo_id=request.repo_id,
+            dataset=request.dataset,
+            top_k=request.top_k,
+            search_mode=request.search_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to run evaluation: {exc}")

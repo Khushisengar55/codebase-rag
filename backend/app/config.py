@@ -51,6 +51,9 @@ class Settings:
     hybrid_rrf_k: int = int(os.getenv("HYBRID_RRF_K", "60"))
     default_search_mode: str = os.getenv("DEFAULT_SEARCH_MODE", "hybrid")
 
+    # RAG Evaluation Telemetry
+    eval_telemetry_path: str = os.getenv("EVAL_TELEMETRY_PATH", "")
+
     @property
     def active_collection_name(self) -> str:
         """Return the ChromaDB collection name for local embeddings."""

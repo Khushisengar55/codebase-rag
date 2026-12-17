@@ -334,3 +334,83 @@ class ImpactAnalysisResponse(BaseModel):
     potential_semantic_references: list[str] = Field(default_factory=list)
     summary: ImpactSummary = Field(default_factory=ImpactSummary)
     limitations: list[str] = Field(default_factory=list)
+
+# ---------------------------------------------------------------------------
+# RAG Evaluation & Telemetry schemas
+# ---------------------------------------------------------------------------
+
+class EvalDatasetItem(BaseModel):
+    """A single labeled evaluation query for retrieval benchmarking."""
+
+    query: str = Field(..., min_length=1, description="Natural language or code query.")
+    repo_id: str | None = Field(None, description="Optional override repository ID.")
+    relevant_files: list[str] = Field(default_factory=list, description="Ground-truth relevant file paths.")
+    relevant_chunk_ids: list[str] = Field(default_factory=list, description="Ground-truth relevant chunk IDs.")
+    expected_symbols: list[str] = Field(default_factory=list, description="Optional expected symbol names.")
+
+
+class EvalRunRequest(BaseModel):
+    """Request body for POST /api/eval/run."""
+
+    repo_id: str = Field(..., min_length=1, description="Default target repository ID.")
+    dataset: list[EvalDatasetItem] = Field(..., description="Evaluation examples to execute.")
+    top_k: int = Field(5, ge=1, le=20, description="Top-K chunks to retrieve per query.")
+    search_mode: Literal["hybrid", "semantic"] = Field(
+        "hybrid",
+        description="Retrieval mode to evaluate.",
+    )
+
+
+class EvalItemResult(BaseModel):
+    """Per-query evaluation result."""
+
+    query: str
+    repo_id: str
+    has_ground_truth: bool
+    precision_at_k: float | None = None
+    recall_at_k: float | None = None
+    reciprocal_rank: float | None = None
+    symbol_hit: bool | None = None
+    retrieval_latency_ms: float = 0.0
+    retrieved_count: int = 0
+    retrieved_files: list[str] = Field(default_factory=list)
+    retrieved_chunk_ids: list[str] = Field(default_factory=list)
+
+
+class EvalRetrievalSummary(BaseModel):
+    """Aggregated retrieval metrics over ground-truth labeled examples."""
+
+    total_examples: int = 0
+    evaluated_with_ground_truth: int = 0
+    missing_ground_truth_count: int = 0
+    precision_at_k: float | None = None
+    recall_at_k: float | None = None
+    mrr: float | None = None
+    symbol_hit_rate: float | None = None
+    avg_retrieval_latency_ms: float = 0.0
+    zero_hit_count: int = 0
+
+
+class EvalRunResponse(BaseModel):
+    """Response body for POST /api/eval/run."""
+
+    repository_id: str
+    search_mode: str
+    top_k: int
+    summary: EvalRetrievalSummary
+    results: list[EvalItemResult] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
+class EvalTelemetryMetricsResponse(BaseModel):
+    """Response body for GET /api/eval/metrics."""
+
+    repository_id: str | None = None
+    total_queries: int = 0
+    avg_retrieval_latency_ms: float = 0.0
+    avg_total_latency_ms: float = 0.0
+    avg_citation_coverage: float = 0.0
+    cited_answer_rate: float = 0.0
+    insufficient_evidence_rate: float = 0.0
+    search_mode_breakdown: dict[str, int] = Field(default_factory=dict)
+    recent_records: list[dict] = Field(default_factory=list)
