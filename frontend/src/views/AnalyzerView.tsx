@@ -5,9 +5,118 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
+  RefreshCw,
+  Check,
+  XCircle,
+  Info,
 } from 'lucide-react';
 import { IngestionStage, IngestionStatusResponse, IngestionSummary } from '../types';
 import { apiClient, ApiError } from '../api/client';
+
+export const ACTIVE_INGEST_STORAGE_KEY = 'codebase-rag-active-ingestion';
+const POLL_INTERVAL_MS = 1500;
+
+export interface PersistedIngestionJob {
+  repo_id: string;
+  repo_url: string;
+}
+
+/**
+ * Extract an active repository job ID from a backend HTTP 409 detail string,
+ * e.g. "Ingestion is already in progress for '...' (repo_id=abc123def456)."
+ */
+export function extractConflictRepoId(detail?: string | null): string | null {
+  if (!detail || typeof detail !== 'string') {
+    return null;
+  }
+  const match = detail.match(/\brepo_id\s*=\s*([A-Za-z0-9_-]+)/i);
+  return match?.[1] ? match[1] : null;
+}
+
+export function isConflictApiError(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.statusCode === 409;
+}
+
+export function isNotFoundApiError(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.statusCode === 404;
+}
+
+export function readPersistedIngestionJob(): PersistedIngestionJob | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) {
+      return null;
+    }
+    const raw = window.sessionStorage.getItem(ACTIVE_INGEST_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Partial<PersistedIngestionJob>;
+    if (
+      typeof parsed?.repo_id === 'string' &&
+      parsed.repo_id.trim() &&
+      typeof parsed?.repo_url === 'string' &&
+      parsed.repo_url.trim()
+    ) {
+      return {
+        repo_id: parsed.repo_id.trim(),
+        repo_url: parsed.repo_url.trim(),
+      };
+    }
+    window.sessionStorage.removeItem(ACTIVE_INGEST_STORAGE_KEY);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePersistedIngestionJob(job: PersistedIngestionJob): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) {
+      return;
+    }
+    const repoId = job.repo_id.trim();
+    const repoUrl = job.repo_url.trim();
+    if (!repoId || !repoUrl) {
+      return;
+    }
+    window.sessionStorage.setItem(
+      ACTIVE_INGEST_STORAGE_KEY,
+      JSON.stringify({ repo_id: repoId, repo_url: repoUrl })
+    );
+  } catch {
+    // Safe fallback when sessionStorage is unavailable
+  }
+}
+
+export function clearPersistedIngestionJob(): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) {
+      return;
+    }
+    window.sessionStorage.removeItem(ACTIVE_INGEST_STORAGE_KEY);
+  } catch {
+    // Safe fallback when sessionStorage is unavailable
+  }
+}
+
+function buildTrackingStatusSeed(
+  repoId: string,
+  repoUrl: string,
+  initialStatus: 'queued' | 'running'
+): IngestionStatusResponse {
+  return {
+    repo_id: repoId,
+    repo_url: repoUrl,
+    current_stage: 'queued',
+    status: initialStatus,
+    progress_percentage: 0,
+    processed_files: 0,
+    total_files: 0,
+    processed_chunks: 0,
+    total_chunks: 0,
+    indexed_chunks: 0,
+  };
+}
 
 const PROGRESS_STAGES: { key: IngestionStage; label: string }[] = [
   { key: 'queued', label: 'Queued' },
@@ -32,24 +141,200 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
   const [jobStatus, setJobStatus] = useState<IngestionStatusResponse | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const isMountedRef = useRef(true);
+  const isPollingInFlightRef = useRef(false);
+  const activeJobRepoIdRef = useRef<string | null>(null);
+  const activeRepoRef = useRef<IngestionSummary | null>(activeRepo);
+  const onIngestSuccessRef = useRef(onIngestSuccess);
+  const completedHandledRepoIdsRef = useRef<Set<string>>(new Set());
+
+  activeRepoRef.current = activeRepo;
+  onIngestSuccessRef.current = onIngestSuccess;
 
   const stopPolling = () => {
+    activeJobRepoIdRef.current = null;
+    isPollingInFlightRef.current = false;
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
   };
 
+  const triggerIngestSuccessOnce = (summary: IngestionSummary) => {
+    if (!summary.repo_id || completedHandledRepoIdsRef.current.has(summary.repo_id)) {
+      return;
+    }
+    completedHandledRepoIdsRef.current.add(summary.repo_id);
+    onIngestSuccessRef.current(summary);
+  };
+
+  const scheduleNextPoll = (repoId: string) => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    isPollingInFlightRef.current = true;
+    pollTimerRef.current = window.setTimeout(() => {
+      pollTimerRef.current = null;
+      isPollingInFlightRef.current = false;
+      void pollStatus(repoId);
+    }, POLL_INTERVAL_MS);
+  };
+
+  const applyStatusResponse = (
+    status: IngestionStatusResponse,
+    options: { fromMountRestore?: boolean; fallbackRepoUrl?: string } = {}
+  ) => {
+    const resolvedUrl = status.repo_url || options.fallbackRepoUrl || '';
+
+    if (status.status === 'completed') {
+      clearPersistedIngestionJob();
+      stopPolling();
+      setIsLoading(false);
+      setInfoMessage(null);
+      setConflictMessage(null);
+      setJobStatus(status);
+      if (resolvedUrl && (!activeRepoRef.current || activeRepoRef.current.repo_id === status.repo_id)) {
+        setRepoUrl(resolvedUrl);
+      }
+      if (status.summary && status.summary.indexing_status === 'completed') {
+        setErrorMessage(null);
+        triggerIngestSuccessOnce(status.summary);
+      } else if (status.summary?.indexing_error) {
+        setErrorMessage(status.summary.indexing_error);
+      }
+      return;
+    }
+
+    if (status.status === 'failed') {
+      clearPersistedIngestionJob();
+      stopPolling();
+      setIsLoading(false);
+      setInfoMessage(null);
+      setConflictMessage(null);
+      setJobStatus(status);
+      if (resolvedUrl && !activeRepoRef.current) {
+        setRepoUrl(resolvedUrl);
+      }
+      setErrorMessage(
+        status.error_message || 'Repository ingestion or indexing failed.'
+      );
+      return;
+    }
+
+    // Active state: queued or running
+    setJobStatus(status);
+    setIsLoading(true);
+    setErrorMessage(null);
+    setConflictMessage(null);
+    if (resolvedUrl) {
+      savePersistedIngestionJob({ repo_id: status.repo_id, repo_url: resolvedUrl });
+      if (options.fromMountRestore) {
+        setRepoUrl(resolvedUrl);
+        setInfoMessage(
+          `Resumed live tracking for active ingestion job (repo_id=${status.repo_id}).`
+        );
+      }
+    }
+    scheduleNextPoll(status.repo_id);
+  };
+
+  const handleStatusFetchError = (err: unknown, savedRepoId?: string) => {
+    if (isNotFoundApiError(err)) {
+      clearPersistedIngestionJob();
+    }
+    stopPolling();
+    setIsLoading(false);
+    setInfoMessage(null);
+    setConflictMessage(null);
+    if (savedRepoId && isNotFoundApiError(err)) {
+      setErrorMessage(
+        `Saved ingestion job (${savedRepoId}) was no longer found on the server.`
+      );
+      return;
+    }
+    setErrorMessage(
+      err instanceof ApiError
+        ? err.message
+        : (err as Error)?.message ||
+          (savedRepoId
+            ? 'Failed to restore previous ingestion progress.'
+            : 'Failed to retrieve ingestion progress.')
+    );
+  };
+
+  const pollStatus = async (repoId: string): Promise<void> => {
+    if (!isMountedRef.current || activeJobRepoIdRef.current !== repoId || isPollingInFlightRef.current) {
+      return;
+    }
+    isPollingInFlightRef.current = true;
+
+    try {
+      const status = await apiClient.getIngestionStatus(repoId);
+      if (!isMountedRef.current || activeJobRepoIdRef.current !== repoId) return;
+
+      applyStatusResponse(status);
+    } catch (err: any) {
+      if (!isMountedRef.current || activeJobRepoIdRef.current !== repoId) return;
+      handleStatusFetchError(err);
+    } finally {
+      if (activeJobRepoIdRef.current !== repoId) {
+        isPollingInFlightRef.current = false;
+      }
+    }
+  };
+
   useEffect(() => {
+    let effectCancelled = false;
     isMountedRef.current = true;
+
+    const saved = readPersistedIngestionJob();
+    if (saved && activeJobRepoIdRef.current === null) {
+      activeJobRepoIdRef.current = saved.repo_id;
+
+      void apiClient
+        .getIngestionStatus(saved.repo_id)
+        .then((status) => {
+          if (
+            effectCancelled ||
+            !isMountedRef.current ||
+            activeJobRepoIdRef.current !== saved.repo_id
+          ) {
+            return;
+          }
+          applyStatusResponse(status, {
+            fromMountRestore: true,
+            fallbackRepoUrl: saved.repo_url,
+          });
+        })
+        .catch((err: any) => {
+          if (
+            effectCancelled ||
+            !isMountedRef.current ||
+            activeJobRepoIdRef.current !== saved.repo_id
+          ) {
+            return;
+          }
+          handleStatusFetchError(err, saved.repo_id);
+        });
+    }
+
     return () => {
+      effectCancelled = true;
       isMountedRef.current = false;
       stopPolling();
     };
   }, []);
+
+  useEffect(() => {
+    if (activeRepo?.repo_url && !isLoading && !activeJobRepoIdRef.current) {
+      setRepoUrl(activeRepo.repo_url);
+    }
+  }, [activeRepo?.repo_id, activeRepo?.repo_url]);
 
   const validateUrl = (url: string): boolean => {
     const trimmed = url.trim();
@@ -75,81 +360,75 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     }
   };
 
-  const pollStatus = async (repoId: string) => {
-    try {
-      const status = await apiClient.getIngestionStatus(repoId);
-      if (!isMountedRef.current) return;
-
-      setJobStatus(status);
-
-      if (status.status === 'completed') {
-        stopPolling();
-        setIsLoading(false);
-        if (status.summary && status.summary.indexing_status === 'completed') {
-          onIngestSuccess(status.summary);
-        }
-      } else if (status.status === 'failed') {
-        stopPolling();
-        setIsLoading(false);
-        setErrorMessage(
-          status.error_message || 'Repository ingestion or indexing failed.'
-        );
-      }
-    } catch (err: any) {
-      if (!isMountedRef.current) return;
-      stopPolling();
-      setIsLoading(false);
-      setErrorMessage(
-        err instanceof ApiError
-          ? err.message
-          : err?.message || 'Failed to retrieve ingestion progress.'
-      );
-    }
-  };
-
-  const handleAnalyze = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const startIngestion = async () => {
     if (!validateUrl(repoUrl) || isLoading) return;
 
     stopPolling();
     setIsLoading(true);
     setErrorMessage(null);
+    setInfoMessage(null);
+    setConflictMessage(null);
     setJobStatus(null);
 
+    const trimmedUrl = repoUrl.trim();
+
     try {
-      const scheduled = await apiClient.ingestRepository(repoUrl);
+      const scheduled = await apiClient.ingestRepository(trimmedUrl);
       if (!isMountedRef.current) return;
+
+      completedHandledRepoIdsRef.current.delete(scheduled.repo_id);
 
       // Backward compatibility if backend returns already completed synchronously
       if (scheduled.status === 'completed' && scheduled.indexing_status === 'completed') {
+        clearPersistedIngestionJob();
         setIsLoading(false);
-        onIngestSuccess(scheduled);
+        triggerIngestSuccessOnce(scheduled);
         return;
       }
 
-      setJobStatus({
+      activeJobRepoIdRef.current = scheduled.repo_id;
+      savePersistedIngestionJob({
         repo_id: scheduled.repo_id,
-        repo_url: scheduled.repo_url,
-        current_stage: 'queued',
-        status: 'queued',
-        progress_percentage: 0,
-        processed_files: 0,
-        total_files: 0,
-        processed_chunks: 0,
-        total_chunks: 0,
-        indexed_chunks: 0,
+        repo_url: scheduled.repo_url || trimmedUrl,
       });
+      setJobStatus(buildTrackingStatusSeed(scheduled.repo_id, scheduled.repo_url || trimmedUrl, 'queued'));
 
       await pollStatus(scheduled.repo_id);
-      if (isMountedRef.current && pollTimerRef.current === null) {
-        pollTimerRef.current = window.setInterval(() => {
-          void pollStatus(scheduled.repo_id);
-        }, 1500);
-      }
     } catch (err: any) {
       if (!isMountedRef.current) return;
+
+      if (isConflictApiError(err)) {
+        const existingRepoId = extractConflictRepoId(err.detail || err.message);
+        if (existingRepoId) {
+          activeJobRepoIdRef.current = existingRepoId;
+          savePersistedIngestionJob({
+            repo_id: existingRepoId,
+            repo_url: trimmedUrl,
+          });
+          setErrorMessage(null);
+          setConflictMessage(null);
+          setInfoMessage(
+            `Ingestion is already running for this repository. Resumed live tracking (repo_id=${existingRepoId}) without starting a duplicate run.`
+          );
+          setJobStatus(buildTrackingStatusSeed(existingRepoId, trimmedUrl, 'running'));
+          await pollStatus(existingRepoId);
+          return;
+        }
+
+        stopPolling();
+        setIsLoading(false);
+        setErrorMessage(null);
+        setInfoMessage(null);
+        setConflictMessage(
+          err.message || 'An ingestion job is already in progress for this repository.'
+        );
+        return;
+      }
+
       stopPolling();
       setIsLoading(false);
+      setInfoMessage(null);
+      setConflictMessage(null);
       if (err instanceof ApiError) {
         setErrorMessage(err.message);
       } else {
@@ -158,18 +437,31 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     }
   };
 
+  const handleAnalyze = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await startIngestion();
+  };
+
+  const isFailed = jobStatus?.status === 'failed' || Boolean(errorMessage);
+  const currentStageIndex = PROGRESS_STAGES.findIndex(
+    (s) => s.key === (jobStatus?.current_stage || 'queued')
+  );
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
-      {/* Input Card */}
-      <div className="card">
-        <div className="card-header">
+      {/* Intelligent Ingestion Input Card */}
+      <div className="glass-card">
+        <div className="section-header">
           <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+              <span className="status-badge violet">Intelligent Ingestion Pipeline</span>
+            </div>
             <div className="card-title">
               <GitBranch size={18} color="var(--accent-cyan)" />
               Clone & Index GitHub Repository
             </div>
             <div className="card-desc">
-              Executes shallow clone (depth 1), AST-level symbol parsing, local Sentence Transformers (all-MiniLM-L6-v2) embeddings, and ChromaDB (codebase_rag_local) persistence.
+              Shallow git clone (depth 1), AST symbol & notebook parsing, local all-MiniLM-L6-v2 embeddings (384-dim), and ChromaDB persistence.
             </div>
           </div>
         </div>
@@ -184,7 +476,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                 id="repo-url-input"
                 type="text"
                 className={`input-field ${validationError ? 'error' : ''}`}
-                style={{ flex: 1, minWidth: '280px' }}
+                style={{ flex: 1, minWidth: '240px' }}
                 placeholder="https://github.com/username/repository.git"
                 value={repoUrl}
                 onChange={handleInputChange}
@@ -198,7 +490,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                 {isLoading ? (
                   <>
                     <Loader2 size={16} className="animate-spin" />
-                    Analyzing Pipeline...
+                    Processing Pipeline...
                   </>
                 ) : (
                   <>
@@ -210,100 +502,118 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
             </div>
             {validationError && <span className="form-error">{validationError}</span>}
             <span className="form-hint">
-              Supported schemes: HTTPS only. Unsafe schemes, subpaths, and malicious inputs are automatically rejected.
+              HTTPS public repositories only. Existing ChromaDB collections and isolated repo namespaces are preserved.
             </span>
           </div>
         </form>
 
-        {/* Real-Time Ingestion Progress State */}
-        {(isLoading || jobStatus) && jobStatus?.status !== 'failed' && (
+        {/* Connected Pipeline Stepper & Progress */}
+        {(isLoading || jobStatus) && (
           <div
+            className="sub-panel"
             style={{
               marginTop: '20px',
-              padding: '16px',
-              background: 'var(--bg-tertiary)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: '8px',
               display: 'flex',
               flexDirection: 'column',
-              gap: '14px',
+              gap: '16px',
+              borderColor:
+                jobStatus?.status === 'completed'
+                  ? 'rgba(16, 185, 129, 0.35)'
+                  : isFailed
+                  ? 'rgba(244, 63, 94, 0.35)'
+                  : 'var(--border-violet)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 {jobStatus?.status === 'completed' ? (
                   <CheckCircle2 size={20} color="var(--accent-emerald)" />
+                ) : isFailed ? (
+                  <XCircle size={20} color="var(--accent-rose)" />
                 ) : (
-                  <Loader2 size={20} color="var(--accent-cyan)" className="animate-spin" />
+                  <Loader2 size={20} color="var(--accent-violet)" className="animate-spin" />
                 )}
                 <div>
-                  <div style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  <div style={{ fontSize: '0.9rem', fontWeight: 600, color: 'var(--text-primary)' }}>
                     {jobStatus?.status === 'completed'
                       ? 'Repository Ingestion & Indexing Complete'
-                      : `Stage: ${(jobStatus?.current_stage || 'queued').toUpperCase()}`}
+                      : isFailed
+                      ? 'Pipeline Interrupted'
+                      : `Active Stage: ${(jobStatus?.current_stage || 'queued').toUpperCase()}`}
                   </div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                    Repo ID: <span style={{ fontFamily: 'var(--font-mono)' }}>{jobStatus?.repo_id}</span>
+                    Repository ID:{' '}
+                    <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)' }}>
+                      {jobStatus?.repo_id || 'Pending'}
+                    </span>
                   </div>
                 </div>
               </div>
-              <div style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--accent-cyan)', fontFamily: 'var(--font-mono)' }}>
+              <div
+                style={{
+                  fontSize: '1.125rem',
+                  fontWeight: 700,
+                  color:
+                    jobStatus?.status === 'completed'
+                      ? 'var(--accent-emerald)'
+                      : isFailed
+                      ? 'var(--accent-rose)'
+                      : 'var(--accent-cyan)',
+                  fontFamily: 'var(--font-mono)',
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
                 {Math.round(jobStatus?.progress_percentage ?? 0)}%
               </div>
             </div>
 
-            {/* Progress Bar */}
-            <div
-              style={{
-                width: '100%',
-                height: '8px',
-                background: 'var(--bg-secondary)',
-                borderRadius: '999px',
-                overflow: 'hidden',
-                border: '1px solid var(--border-subtle)',
-              }}
-            >
+            {/* Smooth Progress Track */}
+            <div className="pipeline-progress-track">
               <div
+                className="pipeline-progress-fill"
                 style={{
                   width: `${Math.min(100, Math.max(0, jobStatus?.progress_percentage ?? 0))}%`,
-                  height: '100%',
-                  background: jobStatus?.status === 'completed' ? 'var(--accent-emerald)' : 'var(--accent-cyan)',
-                  transition: 'width 0.3s ease',
+                  background:
+                    jobStatus?.status === 'completed'
+                      ? 'var(--accent-emerald)'
+                      : isFailed
+                      ? 'var(--accent-rose)'
+                      : 'linear-gradient(90deg, var(--accent-violet), var(--accent-cyan))',
                 }}
               />
             </div>
 
-            {/* Stage Indicators */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+            {/* Connected 7-Stage Stepper */}
+            <div className="pipeline-stepper">
               {PROGRESS_STAGES.map((st, idx) => {
-                const currentIdx = PROGRESS_STAGES.findIndex((s) => s.key === (jobStatus?.current_stage || 'queued'));
-                const isDone = jobStatus?.status === 'completed' || (currentIdx >= 0 && idx < currentIdx);
-                const isCurrent = jobStatus?.status !== 'completed' && st.key === jobStatus?.current_stage;
+                const isDone =
+                  jobStatus?.status === 'completed' ||
+                  (currentStageIndex >= 0 && idx < currentStageIndex);
+                const isCurrent =
+                  jobStatus?.status !== 'completed' && st.key === jobStatus?.current_stage;
+                const stepClass = isCurrent
+                  ? isFailed
+                    ? 'failed'
+                    : 'active'
+                  : isDone
+                  ? 'done'
+                  : '';
+
                 return (
-                  <span
-                    key={st.key}
-                    style={{
-                      fontSize: '0.7rem',
-                      fontWeight: 600,
-                      padding: '3px 8px',
-                      borderRadius: '999px',
-                      background: isCurrent
-                        ? 'rgba(34, 211, 238, 0.16)'
-                        : isDone
-                        ? 'rgba(16, 185, 129, 0.14)'
-                        : 'var(--bg-secondary)',
-                      color: isCurrent
-                        ? 'var(--accent-cyan)'
-                        : isDone
-                        ? 'var(--accent-emerald)'
-                        : 'var(--text-muted)',
-                      border: isCurrent
-                        ? '1px solid rgba(34, 211, 238, 0.4)'
-                        : '1px solid var(--border-subtle)',
-                    }}
-                  >
-                    {st.label}
-                  </span>
+                  <div key={st.key} className={`pipeline-step ${stepClass}`}>
+                    <div className="pipeline-step-dot">
+                      {isDone ? (
+                        <Check size={13} />
+                      ) : isCurrent && isFailed ? (
+                        <XCircle size={13} />
+                      ) : isCurrent ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        idx + 1
+                      )}
+                    </div>
+                    <div className="pipeline-step-label">{st.label}</div>
+                  </div>
                 );
               })}
             </div>
@@ -316,21 +626,21 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                 gap: '10px',
               }}
             >
-              <div style={{ background: 'var(--bg-secondary)', padding: '10px 12px', borderRadius: '6px' }}>
-                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>FILES</div>
-                <div style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '2px' }}>
+              <div className="kpi-tile" style={{ background: 'var(--bg-card)' }}>
+                <div className="metric-label" style={{ fontSize: '0.68rem' }}>Files Processed</div>
+                <div style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '3px', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums' }}>
                   {jobStatus?.processed_files ?? 0} / {jobStatus?.total_files ?? 0}
                 </div>
               </div>
-              <div style={{ background: 'var(--bg-secondary)', padding: '10px 12px', borderRadius: '6px' }}>
-                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>CHUNKS PROCESSED</div>
-                <div style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '2px' }}>
+              <div className="kpi-tile" style={{ background: 'var(--bg-card)' }}>
+                <div className="metric-label" style={{ fontSize: '0.68rem' }}>Chunks Embedded</div>
+                <div style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '3px', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums' }}>
                   {jobStatus?.processed_chunks ?? 0} / {jobStatus?.total_chunks ?? 0}
                 </div>
               </div>
-              <div style={{ background: 'var(--bg-secondary)', padding: '10px 12px', borderRadius: '6px' }}>
-                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>INDEXED IN CHROMADB</div>
-                <div style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--accent-cyan)', marginTop: '2px' }}>
+              <div className="kpi-tile" style={{ background: 'var(--bg-card)' }}>
+                <div className="metric-label" style={{ fontSize: '0.68rem' }}>Indexed in ChromaDB</div>
+                <div style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--accent-cyan)', marginTop: '3px', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums' }}>
                   {jobStatus?.indexed_chunks ?? 0}
                 </div>
               </div>
@@ -338,51 +648,83 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
           </div>
         )}
 
-        {/* Error Feedback */}
-        {errorMessage && (
-          <div
-            style={{
-              marginTop: '20px',
-              padding: '16px',
-              background: 'rgba(244, 63, 94, 0.1)',
-              border: '1px solid rgba(244, 63, 94, 0.3)',
-              borderRadius: '8px',
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: '12px',
-            }}
-          >
-            <AlertCircle size={20} color="var(--accent-rose)" style={{ flexShrink: 0, marginTop: '2px' }} />
-            <div>
-              <div style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--accent-rose)' }}>
-                Repository Ingestion Failed
-              </div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-primary)', marginTop: '4px' }}>
-                {errorMessage}
+        {/* Informational State for Auto-Attached / Restored Ingestion */}
+        {infoMessage && (
+          <div className="alert-banner info" style={{ marginTop: '18px' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: 1 }}>
+              <Info size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <div>
+                <div style={{ fontWeight: 600 }}>Ingestion Already In Progress</div>
+                <div style={{ color: 'var(--text-primary)', marginTop: '2px', fontSize: '0.78rem' }}>
+                  {infoMessage}
+                </div>
               </div>
             </div>
+          </div>
+        )}
+
+        {/* Conflict Notice When repo_id Cannot Be Parsed */}
+        {conflictMessage && (
+          <div className="alert-banner warning" style={{ marginTop: '18px' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: 1 }}>
+              <AlertCircle size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <div>
+                <div style={{ fontWeight: 600 }}>Ingestion Already In Progress</div>
+                <div style={{ color: 'var(--text-primary)', marginTop: '2px', fontSize: '0.78rem' }}>
+                  {conflictMessage}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Error Feedback & Retry */}
+        {errorMessage && (
+          <div className="alert-banner error" style={{ marginTop: '18px' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: 1 }}>
+              <AlertCircle size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <div>
+                <div style={{ fontWeight: 600 }}>Repository Ingestion Failed</div>
+                <div style={{ color: 'var(--text-primary)', marginTop: '2px', fontSize: '0.78rem' }}>
+                  {errorMessage}
+                </div>
+              </div>
+            </div>
+            {!isLoading && repoUrl.trim() && (
+              <button
+                type="button"
+                onClick={() => void startIngestion()}
+                className="btn btn-secondary"
+                style={{ padding: '6px 12px', fontSize: '0.8125rem', flexShrink: 0 }}
+              >
+                <RefreshCw size={14} />
+                Retry
+              </button>
+            )}
           </div>
         )}
       </div>
 
       {/* Indexing Results Card */}
       {activeRepo && (
-        <div className="card">
-          <div className="card-header">
+        <div className="glass-card">
+          <div className="section-header">
             <div>
               <div className="card-title">
                 <CheckCircle2 size={18} color="var(--accent-emerald)" />
                 Ingestion & Indexing Summary
               </div>
-              <div className="card-desc">Repository: {activeRepo.repo_url}</div>
+              <div className="card-desc" style={{ fontFamily: 'var(--font-mono)' }}>
+                {activeRepo.repo_url}
+              </div>
             </div>
             <span
-              className={`badge ${
+              className={`status-badge ${
                 activeRepo.indexing_status === 'completed'
-                  ? 'badge-success'
+                  ? 'success'
                   : activeRepo.indexing_status === 'failed'
-                  ? 'badge-danger'
-                  : 'badge-warning'
+                  ? 'danger'
+                  : 'warning'
               }`}
             >
               <span className="status-dot"></span>
@@ -393,49 +735,43 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-              gap: '16px',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+              gap: '14px',
             }}
           >
-            <div style={{ background: 'var(--bg-tertiary)', padding: '16px', borderRadius: '8px' }}>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>FILES PROCESSED</div>
-              <div style={{ fontSize: '1.5rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '4px' }}>
+            <div className="kpi-tile">
+              <div className="metric-label">Files Processed</div>
+              <div className="metric-value" style={{ fontSize: '1.5rem', marginTop: '4px' }}>
                 {activeRepo.files_processed}
               </div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                {activeRepo.total_files_discovered} total scanned
-              </div>
+              <div className="metric-meta">{activeRepo.total_files_discovered} total scanned</div>
             </div>
 
-            <div style={{ background: 'var(--bg-tertiary)', padding: '16px', borderRadius: '8px' }}>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>CHUNKS INDEXED</div>
-              <div style={{ fontSize: '1.5rem', fontWeight: 700, color: 'var(--accent-cyan)', marginTop: '4px' }}>
+            <div className="kpi-tile">
+              <div className="metric-label">Chunks Indexed</div>
+              <div className="metric-value" style={{ fontSize: '1.5rem', color: 'var(--accent-cyan)', marginTop: '4px' }}>
                 {activeRepo.indexed_chunks}
               </div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                {activeRepo.total_chunks} total generated
-              </div>
+              <div className="metric-meta">{activeRepo.total_chunks} total generated</div>
             </div>
 
-            <div style={{ background: 'var(--bg-tertiary)', padding: '16px', borderRadius: '8px' }}>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>IGNORED / FILTERED</div>
-              <div style={{ fontSize: '1.5rem', fontWeight: 700, color: 'var(--text-secondary)', marginTop: '4px' }}>
+            <div className="kpi-tile">
+              <div className="metric-label">Ignored / Filtered</div>
+              <div className="metric-value" style={{ fontSize: '1.5rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
                 {activeRepo.ignored_files}
               </div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                Binaries, node_modules, .env
-              </div>
+              <div className="metric-meta">Binaries, lockfiles, noisy XML/CSV</div>
             </div>
 
-            <div style={{ background: 'var(--bg-tertiary)', padding: '16px', borderRadius: '8px' }}>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>ISOLATED REPO ID</div>
+            <div className="kpi-tile">
+              <div className="metric-label">Isolated Repo ID</div>
               <div
                 style={{
                   fontSize: '1rem',
-                  fontWeight: 600,
+                  fontWeight: 700,
                   fontFamily: 'var(--font-mono)',
-                  color: 'var(--text-primary)',
-                  marginTop: '8px',
+                  color: 'var(--accent-violet)',
+                  marginTop: '10px',
                 }}
               >
                 {activeRepo.repo_id}
@@ -444,18 +780,10 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
           </div>
 
           {activeRepo.indexing_error && (
-            <div
-              style={{
-                marginTop: '16px',
-                padding: '12px 16px',
-                background: 'rgba(244, 63, 94, 0.1)',
-                border: '1px solid rgba(244, 63, 94, 0.3)',
-                borderRadius: '8px',
-                color: 'var(--accent-rose)',
-                fontSize: '0.8125rem',
-              }}
-            >
-              <strong>Indexing Warning:</strong> {activeRepo.indexing_error}
+            <div className="alert-banner warning" style={{ marginTop: '16px' }}>
+              <span>
+                <strong>Indexing Warning:</strong> {activeRepo.indexing_error}
+              </span>
             </div>
           )}
         </div>
