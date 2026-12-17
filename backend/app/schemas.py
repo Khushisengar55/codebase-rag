@@ -146,3 +146,75 @@ class ChatResponse(BaseModel):
     citations: list[Citation] = Field(default_factory=list, description="Verified source code citations.")
     retrieved_chunks_count: int = Field(0, description="Total relevant code chunks retrieved from ChromaDB.")
     repo_id: str = Field(..., description="Target repository ID.")
+
+# ---------------------------------------------------------------------------
+# Repository Analytics schemas
+# ---------------------------------------------------------------------------
+
+class RepoAnalyticsSummary(BaseModel):
+    """High-level structural metrics for an indexed repository."""
+
+    total_indexed_chunks: int = Field(0, description="Total deduplicated indexed chunks in ChromaDB.")
+    unique_files: int = Field(0, description="Unique file paths represented in indexed chunks.")
+    average_chunks_per_file: float = Field(0.0, description="Average indexed chunks per unique file.")
+    total_indexed_lines: int | None = Field(
+        None,
+        description="Total unique indexed line span (merged intervals per file), or None if unreliable.",
+    )
+
+
+class FileChunkMetric(BaseModel):
+    """Chunk and line-span metrics for a single file."""
+
+    file_path: str
+    language: str
+    chunk_count: int
+    indexed_lines: int | None = None
+
+
+class SymbolCounts(BaseModel):
+    """Deduplicated symbol counts where symbol metadata is available."""
+
+    functions: int = 0
+    classes: int = 0
+    methods: int = 0
+    blocks: int = 0
+
+
+class NotebookStatistics(BaseModel):
+    """Breakdown of Jupyter Notebook vs. source-code files and chunks."""
+
+    notebook_files: int = 0
+    notebook_chunks: int = 0
+    source_files: int = 0
+    source_chunks: int = 0
+    notebook_code_cells: int = 0
+    notebook_markdown_cells: int = 0
+
+
+class RepoAnalyticsResponse(BaseModel):
+    """Response body for GET /api/repos/{repo_id}/analytics."""
+
+    repository_id: str
+    summary: RepoAnalyticsSummary
+    language_distribution: dict[str, int] = Field(
+        default_factory=dict,
+        description="Indexed chunk count per detected language.",
+    )
+    language_file_distribution: dict[str, int] = Field(
+        default_factory=dict,
+        description="Unique file count per detected language.",
+    )
+    file_type_distribution: dict[str, int] = Field(
+        default_factory=dict,
+        description="Unique file count per file extension.",
+    )
+    symbol_distribution: dict[str, int] = Field(
+        default_factory=dict,
+        description="Indexed chunk count per symbol_type.",
+    )
+    symbol_counts: SymbolCounts = Field(default_factory=SymbolCounts)
+    top_files: list[FileChunkMetric] = Field(default_factory=list)
+    notebook_statistics: NotebookStatistics = Field(default_factory=NotebookStatistics)
+    available_metrics: list[str] = Field(default_factory=list)
+    missing_metrics: list[str] = Field(default_factory=list)
