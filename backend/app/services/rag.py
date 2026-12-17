@@ -27,6 +27,7 @@ from typing import Any, Sequence
 from app.config import settings
 from app.schemas import ChatResponse, Citation, RetrievedChunk
 from app.services.embeddings import BaseEmbeddingProvider, get_embedding_provider
+from app.services.pipeline import search_codebase
 from app.services.vector_store import ChromaVectorStore, get_vector_store
 
 logger = logging.getLogger(__name__)
@@ -445,6 +446,7 @@ class RAGService:
         repo_id: str,
         question: str,
         top_k: int = 5,
+        search_mode: str | None = None,
     ) -> ChatResponse:
         """End-to-end grounded RAG question answering."""
         t_total_start = time.perf_counter()
@@ -470,7 +472,7 @@ class RAGService:
                 repo_id=repo_id,
             )
 
-        # 2. Retrieve relevant chunks
+        # 2. Retrieve relevant chunks (Hybrid BM25 + dense RRF by default, or semantic)
         emb_svc = self._get_embedding_service()
         try:
             t_emb_start = time.perf_counter()
@@ -481,10 +483,14 @@ class RAGService:
             raise RuntimeError(f"Embedding query failed: {exc}") from exc
 
         t_retrieval_start = time.perf_counter()
-        retrieved_chunks = vstore.query(
-            query_embedding=query_emb,
+        retrieved_chunks = search_codebase(
+            query=question,
             repo_id=repo_id,
             top_k=top_k,
+            embedding_service=emb_svc,
+            vector_store=vstore,
+            search_mode=search_mode,
+            query_embedding=query_emb,
         )
         dur_retrieval = time.perf_counter() - t_retrieval_start
 

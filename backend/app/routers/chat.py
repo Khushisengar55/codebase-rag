@@ -37,11 +37,14 @@ def chat_endpoint(request: ChatRequest) -> ChatResponse:
 
     rag_service = get_rag_service()
     try:
-        response = rag_service.answer_question(
-            repo_id=request.repo_id,
-            question=request.question,
-            top_k=request.top_k,
-        )
+        kwargs = {
+            "repo_id": request.repo_id,
+            "question": request.question,
+            "top_k": request.top_k,
+        }
+        if request.search_mode is not None:
+            kwargs["search_mode"] = request.search_mode
+        response = rag_service.answer_question(**kwargs)
         total_api_duration = time.perf_counter() - t_api_start
         logger.info(
             "[Chat API Performance] repo_id=%s | total_api_duration=%.3fs",
