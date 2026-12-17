@@ -3,6 +3,8 @@
 from fastapi import APIRouter, HTTPException
 
 from app.schemas import IngestRequest, IngestionStatusResponse, IngestionSummary
+from app.schemas import RepoAnalyticsResponse
+from app.services.analytics import compute_repository_analytics
 from app.services.ingestor import (
     DuplicateIngestionError,
     get_ingestion_status,
@@ -36,3 +38,13 @@ def ingest_status(repo_id: str) -> IngestionStatusResponse:
     if status is None:
         raise HTTPException(status_code=404, detail=f"Ingestion job '{repo_id}' not found.")
     return status
+
+@router.get("/repos/{repo_id}/analytics", response_model=RepoAnalyticsResponse)
+def get_repo_analytics(repo_id: str) -> RepoAnalyticsResponse:
+    """Compute and return structural analytics for an indexed repository."""
+    try:
+        return compute_repository_analytics(repo_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to compute analytics: {exc}")
