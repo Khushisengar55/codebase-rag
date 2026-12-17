@@ -7,15 +7,19 @@ import {
   FileCode,
   Loader2,
   AlertCircle,
+  RefreshCw,
+  SlidersHorizontal,
 } from 'lucide-react';
-import { IngestionSummary, ChatMessage, Citation } from '../types';
+import { IngestionSummary, ChatMessage, Citation, SearchMode } from '../types';
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
 
 interface ChatViewProps {
   activeRepo: IngestionSummary | null;
   messages: ChatMessage[];
-  onSendMessage: (question: string) => Promise<void>;
+  onSendMessage: (question: string, overrideSearchMode?: SearchMode) => Promise<void>;
   isLoading: boolean;
+  searchMode: SearchMode;
+  onSearchModeChange: (mode: SearchMode) => void;
   onSelectCitation: (citation: Citation) => void;
 }
 
@@ -24,6 +28,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   messages,
   onSendMessage,
   isLoading,
+  searchMode,
+  onSearchModeChange,
   onSelectCitation,
 }) => {
   const [inputQuestion, setInputQuestion] = useState('');
@@ -50,6 +56,61 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 140px)', gap: '16px' }}>
+      {/* Repository Context & Search Mode Bar */}
+      <div
+        className="card"
+        style={{
+          padding: '10px 16px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '10px',
+        }}
+      >
+        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+          {activeRepo ? (
+            <>
+              Repository:{' '}
+              <strong style={{ color: 'var(--accent-cyan)', fontFamily: 'var(--font-mono)' }}>
+                {activeRepo.repo_url.replace('https://github.com/', '')}
+              </strong>{' '}
+              <span style={{ color: 'var(--text-muted)' }}>({activeRepo.repo_id})</span>
+            </>
+          ) : (
+            'No active repository selected'
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <SlidersHorizontal size={13} color="var(--text-muted)" />
+          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Retrieval:</span>
+          {(['hybrid', 'semantic'] as SearchMode[]).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => onSearchModeChange(mode)}
+              disabled={isLoading}
+              style={{
+                padding: '4px 10px',
+                borderRadius: '6px',
+                fontSize: '0.75rem',
+                fontWeight: 600,
+                cursor: isLoading ? 'not-allowed' : 'pointer',
+                border:
+                  searchMode === mode
+                    ? '1px solid rgba(6, 182, 212, 0.5)'
+                    : '1px solid var(--border-subtle)',
+                background:
+                  searchMode === mode ? 'rgba(6, 182, 212, 0.14)' : 'var(--bg-tertiary)',
+                color: searchMode === mode ? 'var(--accent-cyan)' : 'var(--text-secondary)',
+              }}
+            >
+              {mode === 'hybrid' ? 'Hybrid (BM25 + Vector)' : 'Semantic Only'}
+            </button>
+          ))}
+        </div>
+      </div>
+
       {/* Chat Messages Container */}
       <div
         className="card"
@@ -201,15 +262,75 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   {msg.role === 'user' ? (
                     <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</div>
                   ) : msg.isError ? (
-                    <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</div>
+                      {msg.failedQuestion && isIndexReady && !isLoading && (
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => void onSendMessage(msg.failedQuestion!, msg.searchMode)}
+                            className="btn btn-secondary"
+                            style={{ padding: '4px 10px', fontSize: '0.75rem' }}
+                          >
+                            <RefreshCw size={12} />
+                            Retry
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   ) : (
-                    <MarkdownRenderer
-                      content={msg.content}
-                      citations={msg.citations}
-                      onSelectCitation={onSelectCitation}
-                    />
+                    <div>
+                      <div
+                        style={{
+                          fontSize: '0.7rem',
+                          color: 'var(--text-muted)',
+                          marginBottom: '8px',
+                          paddingBottom: '6px',
+                          borderBottom: '1px solid var(--border-subtle)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: '6px',
+                        }}
+                      >
+                        <span>
+                          Generated Explanation •{' '}
+                          {msg.searchMode === 'semantic' ? 'Semantic Search' : 'Hybrid Search'}
+                        </span>
+                        <span>
+                          {msg.retrievedCount ?? 0}{' '}
+                          {(msg.retrievedCount ?? 0) === 1 ? 'chunk' : 'chunks'} retrieved
+                        </span>
+                      </div>
+                      <MarkdownRenderer
+                        content={msg.content}
+                        citations={msg.citations}
+                        onSelectCitation={onSelectCitation}
+                      />
+                    </div>
                   )}
                 </div>
+
+                {/* Empty / Uncited Evidence Notice */}
+                {msg.role === 'assistant' &&
+                  !msg.isError &&
+                  (!msg.citations || msg.citations.length === 0) && (
+                    <div
+                      style={{
+                        fontSize: '0.75rem',
+                        color: 'var(--text-muted)',
+                        background: 'var(--bg-tertiary)',
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: '6px',
+                        padding: '6px 10px',
+                        width: '100%',
+                      }}
+                    >
+                      {(msg.retrievedCount ?? 0) === 0
+                        ? 'No matching repository code chunks were retrieved for this query.'
+                        : 'No verified source citations were attached to this response.'}
+                    </div>
+                  )}
 
                 {/* Grounded Citations Display */}
                 {msg.citations && msg.citations.length > 0 && (
@@ -236,7 +357,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       }}
                     >
                       <FileCode size={12} color="var(--accent-cyan)" />
-                      Grounded Source Citations ({msg.citations.length})
+                      Retrieved Source Evidence ({msg.citations.length})
                     </div>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                       {msg.citations.map((c, idx) => (
@@ -257,7 +378,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           }}
                         >
                           <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)' }}>
-                            [{c.citation_id || idx + 1}] {c.file_path}:{c.start_line}-{c.end_line}
+                            [{c.citation_id || idx + 1}] {c.file_path}
+                            {c.start_line > 0 && c.end_line >= c.start_line
+                              ? `:${c.start_line}-${c.end_line}`
+                              : ''}
                           </span>
                           <span style={{ color: 'var(--text-muted)' }}>
                             {c.symbol_name ? `(${c.symbol_name})` : c.symbol_type}

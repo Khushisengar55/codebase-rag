@@ -1,30 +1,125 @@
-import React, { useState } from 'react';
-import { Sidebar } from './components/Sidebar';
-import { Header } from './components/Header';
+import React, { useEffect, useRef, useState } from 'react';
+import { Sidebar, SidebarNavId } from './components/Sidebar';
+import { Header, ThemeMode } from './components/Header';
 import { DashboardView } from './views/DashboardView';
 import { AnalyzerView } from './views/AnalyzerView';
 import { ChatView } from './views/ChatView';
 import { ExplorerView } from './views/ExplorerView';
-import { NavTab, IngestionSummary, ChatMessage, Citation } from './types';
+import { NavTab, IngestionSummary, ChatMessage, Citation, SearchMode } from './types';
 import { apiClient, ApiError } from './api/client';
 
+const THEME_STORAGE_KEY = 'codebase-rag-theme';
+
+function readInitialTheme(): ThemeMode {
+  if (typeof document !== 'undefined') {
+    const attr = document.documentElement.getAttribute('data-theme');
+    if (attr === 'light' || attr === 'dark') {
+      return attr;
+    }
+  }
+  return 'dark';
+}
+
+function mapNavToCoreView(nav: SidebarNavId): NavTab {
+  switch (nav) {
+    case 'dashboard':
+    case 'evaluation':
+      return 'dashboard';
+    case 'analyzer':
+      return 'analyzer';
+    case 'chat':
+      return 'chat';
+    case 'explorer':
+    case 'graph':
+    case 'impact':
+    case 'review':
+      return 'explorer';
+  }
+}
+
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [activeNav, setActiveNav] = useState<SidebarNavId>('dashboard');
+  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [backendHealthy, setBackendHealthy] = useState<boolean | null>(null);
   const [activeRepo, setActiveRepo] = useState<IngestionSummary | null>(null);
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
-  const [isChatLoading, setIsChatLoading] = useState(false);
+  const [chatHistoryByRepo, setChatHistoryByRepo] = useState<Record<string, ChatMessage[]>>({});
+  const [loadingByRepo, setLoadingByRepo] = useState<Record<string, boolean>>({});
+  const [searchMode, setSearchMode] = useState<SearchMode>('hybrid');
   const [selectedCitation, setSelectedCitation] = useState<Citation | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const inFlightReposRef = useRef<Set<string>>(new Set());
+  const isMountedRef = useRef(true);
+
+  const activeCoreView = mapNavToCoreView(activeNav);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiClient
+      .getHealth()
+      .then((res) => {
+        if (!cancelled && isMountedRef.current) {
+          setBackendHealthy(res.status === 'ok');
+        }
+      })
+      .catch(() => {
+        if (!cancelled && isMountedRef.current) {
+          setBackendHealthy(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleToggleTheme = () => {
+    const nextTheme: ThemeMode = theme === 'dark' ? 'light' : 'dark';
+    setTheme(nextTheme);
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', nextTheme);
+      document.documentElement.style.colorScheme = nextTheme;
+    }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+    } catch {
+      // Safe fallback when storage is unavailable
+    }
+  };
+
+  const handleSelectNav = (nav: SidebarNavId) => {
+    setActiveNav(nav);
+    if (nav !== 'evaluation') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const handleNavigateCoreTab = (tab: NavTab) => {
+    setActiveNav(tab);
+  };
 
   const handleIngestSuccess = (summary: IngestionSummary) => {
     if (summary.indexing_status === 'completed') {
       setActiveRepo(summary);
-      setActiveTab('dashboard');
+      setSelectedCitation(null);
+      setActiveNav('dashboard');
     }
   };
 
-  const handleSendMessage = async (question: string) => {
-    if (!activeRepo) return;
+  const handleSendMessage = async (question: string, overrideSearchMode?: SearchMode) => {
+    if (!activeRepo || activeRepo.indexing_status !== 'completed') return;
+
+    const targetRepoId = activeRepo.repo_id;
+    if (inFlightReposRef.current.has(targetRepoId)) return;
+
+    const activeMode = overrideSearchMode ?? searchMode;
+    inFlightReposRef.current.add(targetRepoId);
+    setLoadingByRepo((prev) => ({ ...prev, [targetRepoId]: true }));
 
     const userMsg: ChatMessage = {
       id: String(Date.now()),
@@ -33,11 +128,15 @@ export const App: React.FC = () => {
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
-    setChatMessages((prev) => [...prev, userMsg]);
-    setIsChatLoading(true);
+    setChatHistoryByRepo((prev) => ({
+      ...prev,
+      [targetRepoId]: [...(prev[targetRepoId] || []), userMsg],
+    }));
 
     try {
-      const data = await apiClient.sendChatMessage(activeRepo.repo_id, question, 5);
+      const data = await apiClient.sendChatMessage(targetRepoId, question, 5, activeMode);
+      if (!isMountedRef.current) return;
+
       const botMsg: ChatMessage = {
         id: String(Date.now() + 1),
         role: 'assistant',
@@ -45,10 +144,16 @@ export const App: React.FC = () => {
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         citations: data.citations || [],
         retrievedCount: data.retrieved_chunks_count,
+        searchMode: activeMode,
       };
 
-      setChatMessages((prev) => [...prev, botMsg]);
+      setChatHistoryByRepo((prev) => ({
+        ...prev,
+        [targetRepoId]: [...(prev[targetRepoId] || []), botMsg],
+      }));
     } catch (err: any) {
+      if (!isMountedRef.current) return;
+
       let errorMessage = 'Failed to generate answer from GroqCloud.';
       if (err instanceof ApiError) {
         errorMessage = err.message;
@@ -61,67 +166,87 @@ export const App: React.FC = () => {
         role: 'assistant',
         content: `Error: ${errorMessage}`,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        searchMode: activeMode,
+        failedQuestion: question,
         isError: true,
       };
-      setChatMessages((prev) => [...prev, errorMsg]);
+      setChatHistoryByRepo((prev) => ({
+        ...prev,
+        [targetRepoId]: [...(prev[targetRepoId] || []), errorMsg],
+      }));
     } finally {
-      setIsChatLoading(false);
+      inFlightReposRef.current.delete(targetRepoId);
+      if (isMountedRef.current) {
+        setLoadingByRepo((prev) => ({ ...prev, [targetRepoId]: false }));
+      }
     }
   };
 
+  const currentChatMessages = activeRepo ? chatHistoryByRepo[activeRepo.repo_id] || [] : [];
+  const isChatLoading = Boolean(activeRepo && loadingByRepo[activeRepo.repo_id]);
+
   const handleSelectCitation = (citation: Citation) => {
     setSelectedCitation(citation);
-    setActiveTab('explorer');
+    setActiveNav('explorer');
   };
 
   return (
     <div className="app-container">
       <Sidebar
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        activeNav={activeNav}
+        onSelectNav={handleSelectNav}
         activeRepo={activeRepo}
+        backendHealthy={backendHealthy}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
 
       <div className="main-wrapper">
         <Header
-          activeTab={activeTab}
+          activeNav={activeNav}
           activeRepo={activeRepo}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          backendHealthy={backendHealthy}
           onToggleMobile={() => setMobileSidebarOpen((prev) => !prev)}
         />
 
         <main className="content-body">
-          {activeTab === 'dashboard' && (
+          {/* Keep all 4 core views persistently mounted so state & polling survive navigation */}
+          <div style={{ display: activeCoreView === 'dashboard' ? 'block' : 'none' }}>
             <DashboardView
               activeRepo={activeRepo}
-              onNavigate={setActiveTab}
+              onNavigate={handleNavigateCoreTab}
+              focusSection={activeNav === 'evaluation' ? 'evaluation' : 'overview'}
             />
-          )}
+          </div>
 
-          {activeTab === 'analyzer' && (
+          <div style={{ display: activeCoreView === 'analyzer' ? 'block' : 'none' }}>
             <AnalyzerView
               activeRepo={activeRepo}
               onIngestSuccess={handleIngestSuccess}
             />
-          )}
+          </div>
 
-          {activeTab === 'chat' && (
+          <div style={{ display: activeCoreView === 'chat' ? 'block' : 'none' }}>
             <ChatView
               activeRepo={activeRepo}
-              messages={chatMessages}
+              messages={currentChatMessages}
               onSendMessage={handleSendMessage}
               isLoading={isChatLoading}
+              searchMode={searchMode}
+              onSearchModeChange={setSearchMode}
               onSelectCitation={handleSelectCitation}
             />
-          )}
+          </div>
 
-          {activeTab === 'explorer' && (
+          <div style={{ display: activeCoreView === 'explorer' ? 'block' : 'none' }}>
             <ExplorerView
               activeRepo={activeRepo}
               selectedCitation={selectedCitation}
+              onSelectCitation={setSelectedCitation}
             />
-          )}
+          </div>
         </main>
       </div>
     </div>
