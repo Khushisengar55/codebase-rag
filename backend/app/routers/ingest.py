@@ -5,6 +5,8 @@ from fastapi import APIRouter, HTTPException
 from app.schemas import IngestRequest, IngestionStatusResponse, IngestionSummary
 from app.schemas import RepoAnalyticsResponse
 from app.services.analytics import compute_repository_analytics
+from app.schemas import RepoGraphResponse
+from app.services.dependency_graph import build_dependency_graph
 from app.services.ingestor import (
     DuplicateIngestionError,
     get_ingestion_status,
@@ -48,3 +50,13 @@ def get_repo_analytics(repo_id: str) -> RepoAnalyticsResponse:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to compute analytics: {exc}")
+
+@router.get("/repos/{repo_id}/graph", response_model=RepoGraphResponse)
+def get_repo_graph(repo_id: str) -> RepoGraphResponse:
+    """Build and return the static file dependency graph for an indexed repository."""
+    try:
+        return build_dependency_graph(repo_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to build dependency graph: {exc}")

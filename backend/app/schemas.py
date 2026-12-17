@@ -218,3 +218,62 @@ class RepoAnalyticsResponse(BaseModel):
     notebook_statistics: NotebookStatistics = Field(default_factory=NotebookStatistics)
     available_metrics: list[str] = Field(default_factory=list)
     missing_metrics: list[str] = Field(default_factory=list)
+
+# ---------------------------------------------------------------------------
+# Dependency Graph schemas
+# ---------------------------------------------------------------------------
+
+class GraphNode(BaseModel):
+    """A file or external module node in the repository dependency graph."""
+
+    id: str
+    label: str
+    node_type: Literal["file", "external"]
+    file_path: str | None = None
+    language: str | None = None
+    in_degree: int = 0
+    out_degree: int = 0
+    internal_dependency_count: int = 0
+    external_dependency_count: int = 0
+
+
+class GraphEdge(BaseModel):
+    """A directed import dependency edge between two nodes."""
+
+    source: str
+    target: str
+    edge_type: Literal["internal", "external"]
+    import_statements: list[str] = Field(default_factory=list)
+
+
+class UnresolvedImport(BaseModel):
+    """An internal/relative import that could not be matched to an indexed file."""
+
+    source_file: str
+    specifier: str
+    reason: str
+
+
+class GraphSummary(BaseModel):
+    """High-level summary metrics for the repository dependency graph."""
+
+    total_files: int = 0
+    total_nodes: int = 0
+    internal_nodes: int = 0
+    external_nodes: int = 0
+    total_edges: int = 0
+    internal_dependencies: int = 0
+    external_dependencies: int = 0
+    circular_dependency_count: int = 0
+    unresolved_import_count: int = 0
+
+
+class RepoGraphResponse(BaseModel):
+    """Response body for GET /api/repos/{repo_id}/graph."""
+
+    repository_id: str
+    nodes: list[GraphNode] = Field(default_factory=list)
+    edges: list[GraphEdge] = Field(default_factory=list)
+    summary: GraphSummary = Field(default_factory=GraphSummary)
+    circular_dependencies: list[list[str]] = Field(default_factory=list)
+    unresolved_imports: list[UnresolvedImport] = Field(default_factory=list)
