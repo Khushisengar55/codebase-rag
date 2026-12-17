@@ -42,7 +42,7 @@ def test_config_defaults():
     assert settings.groq_generation_model == "openai/gpt-oss-20b"
     assert settings.active_collection_name == "codebase_rag_local"
     assert settings.host == "127.0.0.1"
-    assert settings.port == 8000
+    assert settings.port == 8001
 
 
 def test_config_has_groq_api_key_logic():
@@ -81,5 +81,6 @@ def test_app_cors_configured():
     ]
     assert len(cors_entries) == 1, "CORSMiddleware not found in user_middleware"
     kwargs = cors_entries[0].kwargs
-    assert "http://localhost:5173" in kwargs["allow_origins"]
+    assert "http://localhost:5174" in kwargs["allow_origins"]
+    assert "http://127.0.0.1:5174" in kwargs["allow_origins"]
     assert kwargs["allow_credentials"] is True

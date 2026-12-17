@@ -22,7 +22,7 @@ class Settings:
     chroma_persist_dir: str = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
     chroma_collection_name: str = os.getenv("CHROMA_COLLECTION_NAME", "codebase_rag_local")
     host: str = os.getenv("HOST", "127.0.0.1")
-    port: int = int(os.getenv("PORT", "8000"))
+    port: int = int(os.getenv("PORT", "8001"))
 
     # Provider Selectors
     embedding_provider: str = os.getenv("EMBEDDING_PROVIDER", "local")
