@@ -4,6 +4,17 @@ import {
   IngestionSummary,
   ChatRequest,
   ChatResponse,
+  SearchMode,
+  RepoAnalyticsResponse,
+  RepoGraphResponse,
+  ImpactAnalysisRequest,
+  ImpactAnalysisResponse,
+  EvalTelemetryMetricsResponse,
+  EvalRunRequest,
+  EvalRunResponse,
+  CodeReviewRequest,
+  CodeReviewResponse,
+  HealthResponse,
 } from '../types';
 
 export class ApiError extends Error {
@@ -69,7 +80,28 @@ class ApiClient {
       throw new ApiError(errorDetail, response.status, errorDetail);
     }
 
-    return (await response.json()) as T;
+    if (response.status === 204) {
+      return undefined as T;
+    }
+
+    const rawText = await response.text();
+    if (!rawText.trim()) {
+      throw new ApiError(
+        'Received an empty response from the backend server.',
+        response.status,
+        'Empty response body'
+      );
+    }
+
+    try {
+      return JSON.parse(rawText) as T;
+    } catch {
+      throw new ApiError(
+        'Received invalid JSON from the backend server.',
+        response.status,
+        rawText.slice(0, 200)
+      );
+    }
   }
 
   /**
@@ -99,17 +131,88 @@ class ApiClient {
   public async sendChatMessage(
     repoId: string,
     question: string,
-    topK: number = 5
+    topK: number = 5,
+    searchMode?: SearchMode
   ): Promise<ChatResponse> {
     const payload: ChatRequest = {
       repo_id: repoId.trim(),
       question: question.trim(),
       top_k: topK,
+      ...(searchMode ? { search_mode: searchMode } : {}),
     };
     return this.request<ChatResponse>('/api/chat', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  }
+
+  /**
+   * Fetch structural repository analytics for an indexed repository.
+   */
+  public async getRepoAnalytics(repoId: string): Promise<RepoAnalyticsResponse> {
+    return this.request<RepoAnalyticsResponse>(
+      `/api/repos/${encodeURIComponent(repoId.trim())}/analytics`,
+      { method: 'GET' }
+    );
+  }
+
+  /**
+   * Fetch the static file-level dependency graph for an indexed repository.
+   */
+  public async getRepoGraph(repoId: string): Promise<RepoGraphResponse> {
+    return this.request<RepoGraphResponse>(
+      `/api/repos/${encodeURIComponent(repoId.trim())}/graph`,
+      { method: 'GET' }
+    );
+  }
+
+  /**
+   * Analyze direct and indirect downstream change impact for modified files/symbols.
+   */
+  public async analyzeChangeImpact(
+    payload: ImpactAnalysisRequest
+  ): Promise<ImpactAnalysisResponse> {
+    return this.request<ImpactAnalysisResponse>('/api/analyze/impact', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
+   * Fetch aggregated RAG runtime telemetry metrics (optionally filtered by repo_id).
+   */
+  public async getEvalMetrics(repoId?: string): Promise<EvalTelemetryMetricsResponse> {
+    const query = repoId && repoId.trim() ? `?repo_id=${encodeURIComponent(repoId.trim())}` : '';
+    return this.request<EvalTelemetryMetricsResponse>(`/api/eval/metrics${query}`, {
+      method: 'GET',
+    });
+  }
+
+  /**
+   * Execute retrieval evaluation (Precision@K, Recall@K, MRR) on a labeled dataset.
+   */
+  public async runRetrievalEvaluation(payload: EvalRunRequest): Promise<EvalRunResponse> {
+    return this.request<EvalRunResponse>('/api/eval/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
+   * Run an evidence-backed AI code review over an indexed repository or file.
+   */
+  public async runCodeReview(payload: CodeReviewRequest): Promise<CodeReviewResponse> {
+    return this.request<CodeReviewResponse>('/api/analyze/review', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
+   * Check backend service health.
+   */
+  public async getHealth(): Promise<HealthResponse> {
+    return this.request<HealthResponse>('/health', { method: 'GET' });
   }
 }
 
