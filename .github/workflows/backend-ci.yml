@@ -23,9 +23,9 @@ jobs:
     env:
       PYTHONUNBUFFERED: "1"
       GROQ_API_KEY: ""
-      CHROMA_PERSIST_DIR: ${{ runner.temp }}/codebase-rag-chroma
-      EVAL_TELEMETRY_PATH: ${{ runner.temp }}/eval-telemetry.jsonl
-      HF_HOME: ${{ runner.temp }}/huggingface
+      CHROMA_PERSIST_DIR: /tmp/codebase-rag-chroma
+      EVAL_TELEMETRY_PATH: /tmp/eval-telemetry.jsonl
+      HF_HOME: /tmp/huggingface
       TOKENIZERS_PARALLELISM: "false"
 
     steps:
