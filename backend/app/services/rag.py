@@ -27,6 +27,7 @@ from typing import Any, Sequence
 from app.config import settings
 from app.schemas import ChatResponse, Citation, RetrievedChunk
 from app.services.embeddings import BaseEmbeddingProvider, get_embedding_provider
+from app.services.evaluator import record_query_telemetry
 from app.services.pipeline import search_codebase
 from app.services.vector_store import ChromaVectorStore, get_vector_store
 
@@ -190,6 +191,7 @@ class RAGService:
         vector_store: ChromaVectorStore | None = None,
         timeout_ms: int = DEFAULT_GENERATION_TIMEOUT_MS,
         generation_provider: str | None = None,
+        telemetry_path: str | None = None,
     ):
         self._generation_provider = (generation_provider or settings.generation_provider).strip().lower()
         if self._generation_provider != "groq":
@@ -203,6 +205,7 @@ class RAGService:
         self._embedding_service = embedding_service
         self._vector_store = vector_store
         self._timeout_ms = timeout_ms
+        self._telemetry_path = telemetry_path
         self.last_timing_breakdown: dict[str, Any] = {}
 
     @property
@@ -558,6 +561,23 @@ class RAGService:
             dur_citation_val,
             dur_total,
         )
+
+        try:
+            effective_mode = (search_mode or settings.default_search_mode).strip().lower()
+            is_insuff = INSUFFICIENT_EVIDENCE_PHRASE.lower() in cleaned_answer.lower()
+            record_query_telemetry(
+                repo_id=repo_id,
+                search_mode=effective_mode,
+                top_k=top_k,
+                retrieved_chunks=list(retrieved_chunks),
+                citations_count=len(citations),
+                insufficient_evidence=is_insuff,
+                retrieval_latency_ms=(dur_query_embedding + dur_retrieval) * 1000.0,
+                total_latency_ms=dur_total * 1000.0,
+                telemetry_path=self._telemetry_path,
+            )
+        except Exception as exc:
+            logger.debug("Non-fatal telemetry recording error: %s", exc)
 
         return ChatResponse(
             answer=cleaned_answer,
