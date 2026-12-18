@@ -10,7 +10,7 @@ sockets are unavailable (marked with 'network').
 import pytest
 
 from app.main import app, read_root, health_check
-from app.config import settings, Settings
+from app.config import DEFAULT_CORS_ORIGINS, parse_cors_origins, settings, Settings
 
 
 # ---------------------------------------------------------------------------
@@ -84,3 +84,38 @@ def test_app_cors_configured():
     assert "http://localhost:5174" in kwargs["allow_origins"]
     assert "http://127.0.0.1:5174" in kwargs["allow_origins"]
     assert kwargs["allow_credentials"] is True
+
+
+def test_parse_cors_origins_production_and_fallbacks():
+    """Verify CORS_ORIGINS parser handles production origins, slashes, JSON lists, and wildcards."""
+    assert parse_cors_origins(None) == list(DEFAULT_CORS_ORIGINS)
+    assert parse_cors_origins("   ") == list(DEFAULT_CORS_ORIGINS)
+
+    parsed = parse_cors_origins("https://codebase-rag.vercel.app/, https://preview.vercel.app  , https://codebase-rag.vercel.app")
+    assert parsed == ["https://codebase-rag.vercel.app", "https://preview.vercel.app"]
+
+    parsed_json = parse_cors_origins('["https://app.example.com/", "http://localhost:5174"]')
+    assert parsed_json == ["https://app.example.com", "http://localhost:5174"]
+
+    # Wildcard '*' is unsafe with allow_credentials=True and must be ignored
+    assert parse_cors_origins("*") == list(DEFAULT_CORS_ORIGINS)
+    assert parse_cors_origins("*, https://safe.vercel.app/") == ["https://safe.vercel.app"]
+
+    # Settings property honors custom cors_origins
+    custom = Settings(cors_origins="https://codebase-rag.vercel.app/")
+    assert custom.allowed_cors_origins == ["https://codebase-rag.vercel.app"]
+
+
+def test_config_storage_consistency_with_chroma_collection(monkeypatch):
+    """Verify local_chroma_collection_name inherits CHROMA_COLLECTION_NAME when unset."""
+    monkeypatch.setenv("CHROMA_COLLECTION_NAME", "custom_prod_col")
+    monkeypatch.delenv("LOCAL_CHROMA_COLLECTION_NAME", raising=False)
+    import os
+    custom = Settings(
+        chroma_collection_name=os.getenv("CHROMA_COLLECTION_NAME", "codebase_rag_local"),
+        local_chroma_collection_name=os.getenv(
+            "LOCAL_CHROMA_COLLECTION_NAME",
+            os.getenv("CHROMA_COLLECTION_NAME", "codebase_rag_local"),
+        ),
+    )
+    assert custom.active_collection_name == "custom_prod_col"

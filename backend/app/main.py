@@ -1,18 +1,20 @@
 from contextlib import asynccontextmanager
 import logging
+import threading
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.config import settings
 from app.routers.ingest import router as ingest_router
 from app.routers.chat import router as chat_router
+from app.security import ApiProtectionMiddleware
 
 logger = logging.getLogger(__name__)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Preload local embedding model at startup without blocking app boot on error."""
+def _preload_model_worker() -> None:
+    """Warm the local embedding model asynchronously so /health responds immediately."""
     try:
         from app.services.embeddings import preload_embedding_model
 
@@ -21,6 +23,16 @@ async def lifespan(app: FastAPI):
             logger.warning("Local embedding model preload did not succeed; will retry lazily on demand.")
     except Exception as exc:
         logger.error("Unexpected error during embedding model preload: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Kick off background model preload on startup without blocking /health probes."""
+    threading.Thread(
+        target=_preload_model_worker,
+        name="embedding_preload",
+        daemon=True,
+    ).start()
     yield
 
 
@@ -31,10 +43,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Allow the local frontend dev server to make cross-origin requests.
+# Inner HTTP protection middleware runs inside CORSMiddleware so 401/413/429
+# responses still carry CORS headers for cross-origin Vercel clients.
+app.add_middleware(ApiProtectionMiddleware)
+
+# Allow configured frontend origins (localhost dev by default; Vercel origin in production).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5174", "http://127.0.0.1:5174"],
+    allow_origins=settings.allowed_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
