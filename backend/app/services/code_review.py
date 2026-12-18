@@ -21,7 +21,7 @@ from app.schemas import (
     CodeReviewResponse,
     RetrievedChunk,
 )
-from app.services.embeddings import BaseEmbeddingProvider
+from app.services.embeddings import BaseEmbeddingProvider, get_cached_embedding_provider
 from app.services.pipeline import search_codebase
 from app.services.rag import RAGService, get_rag_service
 from app.services.vector_store import ChromaVectorStore, get_vector_store
@@ -265,7 +265,11 @@ def run_code_review(
 
     rag_svc = rag_service or get_rag_service()
     vstore = vector_store or rag_svc._get_vector_store()
-    emb_svc = embedding_service if embedding_service is not None else rag_svc._embedding_service
+    emb_svc = (
+        embedding_service
+        if embedding_service is not None
+        else (rag_svc._embedding_service or get_cached_embedding_provider())
+    )
 
     all_chunks = vstore.get_repo_chunks(clean_repo_id)
     selected_chunks, scope, limitations = _select_review_chunks(

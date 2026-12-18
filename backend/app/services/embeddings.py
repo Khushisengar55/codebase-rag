@@ -20,6 +20,8 @@ from abc import ABC, abstractmethod
 from contextlib import nullcontext
 import gc
 import logging
+import os
+from pathlib import Path
 import re
 import threading
 from typing import Any, Sequence
@@ -148,6 +150,13 @@ class LocalEmbeddingService(BaseEmbeddingProvider):
         cache_key = f"{self._model_name}:{self._device}"
         with _LOCAL_MODEL_LOCK:
             if cache_key not in _LOCAL_MODEL_CACHE:
+                configured_hf_home = settings.hf_home or os.getenv("HF_HOME", "")
+                if configured_hf_home:
+                    os.environ.setdefault("HF_HOME", configured_hf_home)
+                    try:
+                        Path(configured_hf_home).mkdir(parents=True, exist_ok=True)
+                    except OSError:
+                        pass
                 self._configure_torch_threads(self._num_threads)
                 logger.info(
                     "Loading local embedding model '%s' on device='%s' (threads=%d)...",
@@ -284,6 +293,22 @@ def get_local_embedding_service() -> LocalEmbeddingService:
 def preload_embedding_model() -> bool:
     """Preload the active local embedding model safely at startup."""
     return get_local_embedding_service().preload()
+
+
+def get_cached_embedding_provider() -> BaseEmbeddingProvider | None:
+    """Return the local embedding service ONLY if the model is already cached in memory.
+
+    Prevents non-chat endpoints (e.g., impact analysis, code review) from blocking on a cold
+    HuggingFace download or failing in offline test suites when preload has not run.
+    """
+    svc = get_local_embedding_service()
+    if svc._model is not None:
+        return svc
+    cache_key = f"{svc.model}:{svc._device}"
+    if cache_key in _LOCAL_MODEL_CACHE:
+        svc._model = _LOCAL_MODEL_CACHE[cache_key]
+        return svc
+    return None
 
 
 def get_embedding_provider(provider: str | None = None) -> BaseEmbeddingProvider:

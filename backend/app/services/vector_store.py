@@ -42,7 +42,7 @@ class ChromaVectorStore:
         client: ClientAPI | None = None,
     ):
         self._persist_dir = str(persist_dir or settings.chroma_persist_dir)
-        self._collection_name = collection_name or settings.chroma_collection_name
+        self._collection_name = collection_name or settings.active_collection_name
         self._client: ClientAPI = client or self._init_client()
         self._collection: Collection = self._get_or_create_collection()
         self._repo_versions: dict[str, int] = {}

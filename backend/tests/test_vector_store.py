@@ -695,3 +695,16 @@ class TestHybridSearch:
     def test_invalid_search_mode_raises_value_error(self):
         with pytest.raises(ValueError, match="Unsupported search_mode"):
             search_codebase("anything", "r1", search_mode="invalid_mode")
+
+
+def test_vector_store_defaults_to_active_collection_name(tmp_path: Path, monkeypatch):
+    """Ensure ChromaVectorStore uses settings.active_collection_name consistently."""
+    from app.config import Settings
+
+    custom_settings = Settings(
+        chroma_collection_name="legacy_unused_col",
+        local_chroma_collection_name="custom_active_col",
+    )
+    monkeypatch.setattr("app.services.vector_store.settings", custom_settings)
+    store = ChromaVectorStore(persist_dir=tmp_path / "chroma_default")
+    assert store.collection_name == "custom_active_col"

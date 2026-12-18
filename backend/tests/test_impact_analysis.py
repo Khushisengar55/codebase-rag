@@ -172,3 +172,27 @@ def test_impact_api_endpoint_and_validation(monkeypatch):
     # Empty changed_files rejected with 422
     bad_resp = client.post("/api/analyze/impact", json={"repo_id": "api_imp", "changed_files": []})
     assert bad_resp.status_code == 422
+
+
+def test_impact_api_uses_cached_embedding_provider(monkeypatch):
+    """Verify /api/analyze/impact reuses cached embedding service for semantic references when warm."""
+    class DummyEmb:
+        def embed_query(self, q: str) -> list[float]:
+            return [0.2, 0.3]
+
+    store = _FakeVectorStore({
+        "cached_imp": [
+            _chunk("1", "cached_imp", "core.py", "Python", "def target_fn(): pass\n", "target_fn", "function"),
+            _chunk("2", "cached_imp", "notes.py", "Python", "# mentions target_fn dynamically\n"),
+        ]
+    })
+    monkeypatch.setattr("app.services.impact_analysis.get_vector_store", lambda collection_name=None: store)
+    monkeypatch.setattr("app.services.impact_analysis.get_cached_embedding_provider", lambda: DummyEmb())
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/analyze/impact",
+        json={"repo_id": "cached_imp", "changed_files": ["core.py"]},
+    )
+    assert resp.status_code == 200
+    assert "notes.py" in resp.json()["potential_semantic_references"]

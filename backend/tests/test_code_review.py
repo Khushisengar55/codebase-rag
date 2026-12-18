@@ -280,3 +280,34 @@ def test_review_api_rate_limit_provider_failure_and_validation(monkeypatch):
     # 4. Request validation (max_findings > 25 -> 422)
     bad_resp = client.post("/api/analyze/review", json={"repo_id": "api_rev", "max_findings": 100})
     assert bad_resp.status_code == 422
+
+
+def test_code_review_uses_cached_embedding_provider_on_large_repo(monkeypatch):
+    """Verify run_code_review picks up cached embedding provider for hybrid chunk selection."""
+    chunks = [
+        _chunk(f"c{i}", "big_repo", f"mod_{i:02d}.py", f"def fn_{i}(): pass", 1, 5, f"fn_{i}")
+        for i in range(15)
+    ]
+    store = _FakeVectorStore({"big_repo": chunks})
+
+    class DummyEmb:
+        def embed_query(self, q: str) -> list[float]:
+            return [0.1, 0.2]
+
+    called = {"search": False}
+
+    def fake_search_codebase(**kwargs):
+        called["search"] = True
+        return [chunks[-1]]
+
+    monkeypatch.setattr("app.services.code_review.search_codebase", fake_search_codebase)
+    monkeypatch.setattr("app.services.code_review.get_cached_embedding_provider", lambda: DummyEmb())
+
+    rag = RAGService(
+        groq_client=_mock_groq_with_json({"insufficient_evidence": False, "findings": []}),
+        groq_api_key="gsk_test",
+        vector_store=store,
+    )
+    res = run_code_review("big_repo", rag_service=rag, vector_store=store)
+    assert res.review_scope == "partial_repository"
+    assert called["search"] is True

@@ -1,9 +1,13 @@
 """Configuration settings for Codebase RAG Assistant backend."""
 
 from dataclasses import dataclass
+import json
+import logging
 from pathlib import Path
 import os
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # Search for .env in current working directory and backend directory
 _backend_dir = Path(__file__).resolve().parent.parent
@@ -14,6 +18,51 @@ if _env_path.exists():
 else:
     load_dotenv()
 
+DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+)
+
+
+def parse_cors_origins(raw: str | None) -> list[str]:
+    """Parse comma-separated or JSON-array CORS origins safely.
+
+    Strips whitespace and trailing slashes, ignores wildcards ('*') when
+    credentials are enabled, and falls back to local development origins
+    if the input is empty or contains no valid HTTP(S) origins.
+    """
+    if not raw or not raw.strip():
+        return list(DEFAULT_CORS_ORIGINS)
+
+    text = raw.strip()
+    candidates: list[str]
+    if text.startswith("["):
+        try:
+            loaded = json.loads(text)
+            candidates = [str(item) for item in loaded] if isinstance(loaded, list) else []
+        except json.JSONDecodeError:
+            candidates = text.split(",")
+    else:
+        candidates = text.split(",")
+
+    origins: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        cleaned = item.strip().rstrip("/")
+        if not cleaned:
+            continue
+        if cleaned == "*":
+            logger.warning("Ignoring wildcard '*' in CORS_ORIGINS because allow_credentials=True.")
+            continue
+        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            logger.warning("Ignoring invalid CORS origin '%s' (must start with http:// or https://).", cleaned)
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            origins.append(cleaned)
+
+    return origins if origins else list(DEFAULT_CORS_ORIGINS)
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -23,6 +72,9 @@ class Settings:
     chroma_collection_name: str = os.getenv("CHROMA_COLLECTION_NAME", "codebase_rag_local")
     host: str = os.getenv("HOST", "127.0.0.1")
     port: int = int(os.getenv("PORT", "8001"))
+    cors_origins: str = os.getenv(
+        "CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174"
+    )
 
     # Provider Selectors
     embedding_provider: str = os.getenv("EMBEDDING_PROVIDER", "local")
@@ -33,10 +85,12 @@ class Settings:
         "LOCAL_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
     )
     local_chroma_collection_name: str = os.getenv(
-        "LOCAL_CHROMA_COLLECTION_NAME", "codebase_rag_local"
+        "LOCAL_CHROMA_COLLECTION_NAME",
+        os.getenv("CHROMA_COLLECTION_NAME", "codebase_rag_local"),
     )
     local_embedding_batch_size: int = int(os.getenv("LOCAL_EMBEDDING_BATCH_SIZE", "16"))
     local_embedding_threads: int = int(os.getenv("LOCAL_EMBEDDING_THREADS", "2"))
+    hf_home: str = os.getenv("HF_HOME", "")
 
     # GroqCloud Free API Generation Configuration
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
@@ -54,10 +108,33 @@ class Settings:
     # RAG Evaluation Telemetry
     eval_telemetry_path: str = os.getenv("EVAL_TELEMETRY_PATH", "")
 
+    # Request, Repository & Abuse Protection Limits
+    max_request_body_bytes: int = int(os.getenv("MAX_REQUEST_BODY_BYTES", "1048576"))
+    max_repo_disk_bytes: int = int(os.getenv("MAX_REPO_DISK_BYTES", "104857600"))
+    max_files_per_repo: int = int(os.getenv("MAX_FILES_PER_REPO", "2000"))
+    max_chunks_per_repo: int = int(os.getenv("MAX_CHUNKS_PER_REPO", "10000"))
+    max_queued_ingestion_jobs: int = int(os.getenv("MAX_QUEUED_INGESTION_JOBS", "5"))
+
+    rate_limit_enabled: bool = (
+        os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+    )
+    ingest_rate_limit_per_hour: int = int(os.getenv("INGEST_RATE_LIMIT_PER_HOUR", "10"))
+    chat_rate_limit_per_minute: int = int(os.getenv("CHAT_RATE_LIMIT_PER_MINUTE", "20"))
+    analysis_rate_limit_per_minute: int = int(os.getenv("ANALYSIS_RATE_LIMIT_PER_MINUTE", "20"))
+    trust_proxy_headers: bool = (
+        os.getenv("TRUST_PROXY_HEADERS", "true").strip().lower() in ("1", "true", "yes", "on")
+    )
+    api_access_token: str = os.getenv("API_ACCESS_TOKEN", "")
+
     @property
     def active_collection_name(self) -> str:
         """Return the ChromaDB collection name for local embeddings."""
         return self.local_chroma_collection_name
+
+    @property
+    def allowed_cors_origins(self) -> list[str]:
+        """Return parsed list of permitted browser origins for CORS."""
+        return parse_cors_origins(self.cors_origins)
 
     @property
     def has_groq_api_key(self) -> bool:

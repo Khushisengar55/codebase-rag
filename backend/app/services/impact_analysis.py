@@ -19,7 +19,7 @@ from app.schemas import (
     RetrievedChunk,
 )
 from app.services.dependency_graph import build_dependency_graph
-from app.services.embeddings import BaseEmbeddingProvider
+from app.services.embeddings import BaseEmbeddingProvider, get_cached_embedding_provider
 from app.services.pipeline import search_codebase
 from app.services.vector_store import ChromaVectorStore, get_vector_store
 
@@ -226,16 +226,17 @@ def analyze_change_impact(
         if _is_test_file(fpath):
             affected_tests.append(fpath)
 
-    # 5. Optional Hybrid Search supplemental semantic references (when embedding_service is available)
+    # 5. Optional Hybrid Search supplemental semantic references (when cached or provided)
     potential_semantic_refs: list[str] = []
-    if embedding_service is not None and target_symbols:
+    emb_svc = embedding_service if embedding_service is not None else get_cached_embedding_provider()
+    if emb_svc is not None and target_symbols:
         try:
             query_text = " ".join(target_symbols[:5])
             hits = search_codebase(
                 query=query_text,
                 repo_id=clean_repo_id,
                 top_k=5,
-                embedding_service=embedding_service,
+                embedding_service=emb_svc,
                 vector_store=vstore,
             )
             already_known = set(visited.keys())
