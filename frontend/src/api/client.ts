@@ -30,14 +30,30 @@ export class ApiError extends Error {
 }
 
 /**
- * Reusable, type-safe API client for Codebase RAG Assistant backend.
- * Uses Vite proxy (/api) by default, or an explicitly configured BASE_URL.
+ * Normalize an optional backend base URL (e.g. from VITE_API_BASE_URL)
+ * by trimming whitespace and stripping trailing slashes.
+ * Returns empty string for local dev so Vite proxies (/api, /health) are used.
  */
-class ApiClient {
+export function normalizeApiBaseUrl(rawUrl?: string): string {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return '';
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return '';
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+/**
+ * Reusable, type-safe API client for Codebase RAG Assistant backend.
+ * Uses Vite proxy (/api) by default when baseUrl is empty, or an explicitly configured URL.
+ */
+export class ApiClient {
   private baseUrl: string;
 
   constructor(baseUrl: string = '') {
-    this.baseUrl = baseUrl;
+    this.baseUrl = normalizeApiBaseUrl(baseUrl);
   }
 
   private async request<T>(endpoint: string, options: RequestInit): Promise<T> {
@@ -216,4 +232,4 @@ class ApiClient {
   }
 }
 
-export const apiClient = new ApiClient();
+export const apiClient = new ApiClient(import.meta.env.VITE_API_BASE_URL);

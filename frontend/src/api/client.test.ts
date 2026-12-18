@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { apiClient } from './client';
+import { ApiClient, apiClient, normalizeApiBaseUrl } from './client';
 
 const fetchMock = vi.fn<
   (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
@@ -167,5 +167,22 @@ describe('ApiClient', () => {
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
 
     await expect(apiClient.getHealth()).resolves.toBeUndefined();
+  });
+
+  it('normalizes optional production API base URL and strips trailing slashes', async () => {
+    expect(normalizeApiBaseUrl(undefined)).toBe('');
+    expect(normalizeApiBaseUrl('   ')).toBe('');
+    expect(normalizeApiBaseUrl('https://rag-api.up.railway.app///')).toBe(
+      'https://rag-api.up.railway.app'
+    );
+
+    const prodClient = new ApiClient('  https://rag-api.up.railway.app/  ');
+    fetchMock.mockResolvedValueOnce(jsonResponse({ status: 'ok' }));
+
+    await expect(prodClient.getHealth()).resolves.toEqual({ status: 'ok' });
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://rag-api.up.railway.app/health',
+      expect.objectContaining({ method: 'GET' })
+    );
   });
 });
