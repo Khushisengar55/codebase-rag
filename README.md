@@ -136,12 +136,14 @@ Codebase-RAG/
 ├── README.md
 ├── backend/
 │   ├── .env.example                        # Safe configuration template
+│   ├── railpack.json                       # Railway Railpack Python 3.13 + git + CPU PyTorch config
 │   ├── requirements.txt                    # Pinned Python dependencies
 │   ├── app/
 │   │   ├── __init__.py
 │   │   ├── config.py                       # Frozen Settings dataclass (python-dotenv)
-│   │   ├── main.py                         # FastAPI app, lifespan preload, CORS, / & /health
+│   │   ├── main.py                         # FastAPI app, background preload, middleware, CORS, / & /health
 │   │   ├── schemas.py                      # API & domain Pydantic schemas
+│   │   ├── security.py                     # Body size guard, per-IP rate limiter & optional token auth
 │   │   ├── routers/
 │   │   │   ├── __init__.py
 │   │   │   ├── chat.py                     # POST /api/chat
@@ -173,13 +175,16 @@ Codebase-RAG/
 │       ├── test_main.py
 │       ├── test_rag.py
 │       ├── test_rate_limiting.py
+│       ├── test_security.py
 │       └── test_vector_store.py
 ├── docs/                                   # Reserved for screenshots & documentation assets
 └── frontend/
+    ├── .env.example                        # Optional production API origin template
     ├── index.html                          # Theme bootstrap & font imports
     ├── package.json                        # Frontend scripts & dependencies
     ├── package-lock.json
     ├── tsconfig.json
+    ├── vercel.json                         # Vercel SPA fallback rewrite configuration
     ├── vite.config.ts                      # Dev server (127.0.0.1:5174) & backend proxies
     ├── public/
     │   └── favicon.svg
@@ -331,7 +336,7 @@ Verification endpoints once running:
 - **Health Check:** `http://127.0.0.1:8001/health` (returns `{"status": "ok"}`)
 - **OpenAPI / Swagger Docs:** `http://127.0.0.1:8001/docs`
 
-> On startup, FastAPI executes its lifespan handler to preload the `all-MiniLM-L6-v2` embedding model. If preloading fails (for example, offline without a local cache), the error is logged without crashing API startup.
+> On startup, FastAPI launches embedding model preloading in a background thread so `/health` responds immediately while `all-MiniLM-L6-v2` warms in cache. If preloading fails (for example, offline without a local cache), the error is logged without crashing API startup.
 
 ---
 
@@ -362,26 +367,45 @@ Backend configuration is loaded from `backend/.env` (when present, otherwise sta
 
 | Variable | Default / Example Value | Description |
 |---|---|---|
-| `HOST` | `127.0.0.1` | Host interface bound by the backend server config |
-| `PORT` | `8001` | Port configured for Codebase RAG backend |
-| `CHROMA_PERSIST_DIR` | `./chroma_db` | Local filesystem path for persistent ChromaDB storage |
-| `CHROMA_COLLECTION_NAME` | `codebase_rag_local` | Base collection setting in `.env.example` / config |
-| `LOCAL_CHROMA_COLLECTION_NAME` | `codebase_rag_local` | Active ChromaDB collection name used by `settings.active_collection_name` |
+| `HOST` | `127.0.0.1` | Host interface bound by the backend server config (`0.0.0.0` via Railway Railpack `startCommand`) |
+| `PORT` | `8001` | Port configured for Codebase RAG backend (overridden dynamically by Railway `$PORT`) |
+| `CORS_ORIGINS` | `http://localhost:5174,http://127.0.0.1:5174` | Comma-separated or JSON array of allowed browser origins for CORS (set to your Vercel URL in production) |
+| `CHROMA_PERSIST_DIR` | `./chroma_db` | Local/volume filesystem path for persistent ChromaDB storage (e.g. `/data/chroma_db` on Railway) |
+| `CHROMA_COLLECTION_NAME` | `codebase_rag_local` | Base collection fallback setting |
+| `LOCAL_CHROMA_COLLECTION_NAME` | `codebase_rag_local` | Active ChromaDB collection name used across services and `ChromaVectorStore` |
 | `EMBEDDING_PROVIDER` | `local` | Active embedding provider (`local` only supported) |
 | `LOCAL_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Hugging Face / cached SentenceTransformer model ID (384 dimensions) |
 | `LOCAL_EMBEDDING_BATCH_SIZE` | `16` | Batch size for CPU embedding generation (auto-reduces to `8` on memory errors) |
 | `LOCAL_EMBEDDING_THREADS` | `2` | Torch CPU thread count for local embeddings (auto-reduces to `1` on fallback) |
+| `HF_HOME` | `""` | Optional Hugging Face model cache directory (set e.g. `/data/huggingface` on Railway Volume) |
 | `GENERATION_PROVIDER` | `groq` | Active LLM generation provider (`groq` only supported) |
-| `GROQ_API_KEY` | `your_groq_api_key_here` | Secret GroqCloud API key required for chat and AI code review (keep private in `.env`) |
+| `GROQ_API_KEY` | `your_groq_api_key_here` | Secret GroqCloud API key required for chat and AI code review (keep private in `.env` / Railway secrets) |
 | `GROQ_GENERATION_MODEL` | `openai/gpt-oss-20b` | GroqCloud chat completion model ID |
 | `CSV_MAX_FILE_SIZE_BYTES` | `5120` | Maximum raw size in bytes for `.csv` files (`5 KB`) before ingestion skips them |
 | `CSV_MAX_LINES` | `50` | Maximum line count allowed for `.csv` files |
 | `XML_MAX_FILE_SIZE_BYTES` | `51200` | Maximum size in bytes for `.xml` files (`50 KB`); Haar cascades / `<opencv_storage>` XML files are always skipped |
 | `HYBRID_RRF_K` | `60` | Reciprocal Rank Fusion constant `k` used when combining dense and BM25 rankings |
 | `DEFAULT_SEARCH_MODE` | `hybrid` | Default retrieval mode (`hybrid` or `semantic`) when omitted in requests |
-| `EVAL_TELEMETRY_PATH` | `""` | Optional custom path for JSONL telemetry (empty defaults to `<CHROMA_PERSIST_DIR>/eval_telemetry.jsonl`, i.e., `./chroma_db/eval_telemetry.jsonl`) |
+| `EVAL_TELEMETRY_PATH` | `""` | Optional custom path for JSONL telemetry (empty defaults to `<CHROMA_PERSIST_DIR>/eval_telemetry.jsonl`) |
+| `MAX_REQUEST_BODY_BYTES` | `1048576` | Maximum HTTP request body size (`1 MB`) enforced by `ApiProtectionMiddleware` (`413` if exceeded) |
+| `MAX_REPO_DISK_BYTES` | `104857600` | Maximum cloned repository size (`100 MB`) before rejecting ingestion |
+| `MAX_FILES_PER_REPO` | `2000` | Maximum supported files processed per repository |
+| `MAX_CHUNKS_PER_REPO` | `10000` | Maximum generated code chunks permitted per repository |
+| `MAX_QUEUED_INGESTION_JOBS` | `5` | Maximum concurrent/queued background ingestion jobs (`429` when full) |
+| `RATE_LIMIT_ENABLED` | `true` | Enables sliding-window per-IP rate limiting on HTTP `POST` write/AI endpoints |
+| `INGEST_RATE_LIMIT_PER_HOUR` | `10` | Per-IP hourly limit on `POST /api/ingest` |
+| `CHAT_RATE_LIMIT_PER_MINUTE` | `20` | Per-IP per-minute limit on `POST /api/chat` |
+| `ANALYSIS_RATE_LIMIT_PER_MINUTE` | `20` | Per-IP per-minute limit shared by `/api/analyze/*` and `/api/eval/run` |
+| `TRUST_PROXY_HEADERS` | `true` | Reads `X-Forwarded-For` / `X-Real-IP` behind reverse proxies such as Railway |
+| `API_ACCESS_TOKEN` | `""` | Optional server-side `X-API-Key` / Bearer guard on `/api/*` (leave empty for public browser UIs) |
 
-> **Security:** Never commit `backend/.env` or expose `GROQ_API_KEY`. The backend also sanitizes `gsk_...` tokens and key query parameters in error responses.
+### Frontend Environment Variables (`frontend/.env.example`)
+
+| Variable | Default / Example Value | Description |
+|---|---|---|
+| `VITE_API_BASE_URL` | `""` (unset locally) | Production Railway backend origin (`https://your-backend.up.railway.app`); leave unset locally to use Vite's `/api` and `/health` proxy |
+
+> **Security:** Never commit `backend/.env`, never expose `GROQ_API_KEY`, and **never** put shared secrets or API tokens in `VITE_*` frontend variables (Vite bundles `VITE_*` values into client JavaScript). The backend also sanitizes `gsk_...` tokens and strips internal trace structures from HTTP 500 responses.
 
 ---
 
@@ -393,7 +417,7 @@ All routes below are verified directly from `backend/app/main.py`, `backend/app/
 |---|---|---|---|---|
 | `GET` | `/` | Root service metadata | — | JSON service info |
 | `GET` | `/health` | Backend liveness probe | — | `{"status": "ok"}` |
-| `POST` | `/api/ingest` | Validate GitHub URL & queue background clone/chunk/embed/index job | `IngestRequest` | `IngestionSummary` (`400`, `409`) |
+| `POST` | `/api/ingest` | Validate GitHub URL & queue background clone/chunk/embed/index job | `IngestRequest` | `IngestionSummary` (`400`, `409`, `413`, `429`) |
 | `GET` | `/api/ingest/{repo_id}/status` | Poll real-time stage and counter progress for an ingestion job | Path: `repo_id` | `IngestionStatusResponse` (`404`) |
 | `POST` | `/api/chat` | Ask a grounded question about an indexed repository | `ChatRequest` | `ChatResponse` (`400`, `429`, `503`, `504`, `500`) |
 | `GET` | `/api/repos/{repo_id}/analytics` | Compute structural metrics, symbol counts & language splits | Path: `repo_id` | `RepoAnalyticsResponse` |
@@ -424,9 +448,9 @@ Response (`IngestionSummary` immediately after scheduling):
   "ignored_files": 0,
   "files_processed": 0,
   "language_counts": {},
-  "status": "pending",
-  "ingestion_status": "pending",
-  "indexing_status": "skipped",
+  "status": "queued",
+  "ingestion_status": "queued",
+  "indexing_status": "pending",
   "total_chunks": 0,
   "indexed_chunks": 0,
   "indexing_error": null,
@@ -528,20 +552,21 @@ Request (`CodeReviewRequest`):
 
 ### Backend Unit & Integration Tests (`pytest`)
 
-Run all 13 backend test modules from the `backend` directory:
+Run all 14 backend test modules from the `backend` directory:
 
 ```powershell
 cd backend
 .\venv\Scripts\python.exe -m pytest tests -q
 ```
 
-Verified locally: **`186 passed` in `22.87s`** using mocked `SentenceTransformer` and `Groq` clients plus isolated temporary directories (no network API calls or mutations to `./chroma_db`).
+Verified locally: **`199 passed` in `31.53s`** using mocked `SentenceTransformer` and `Groq` clients plus isolated temporary directories (no network API calls or mutations to `./chroma_db`).
 
 Test suite coverage across `backend/tests/`:
-- `test_ingestor.py` & `test_auto_indexing.py` — URL validation, filters, `.ipynb` parsing, background stages, duplicate `409` protection, rollback behavior
+- `test_ingestor.py` & `test_auto_indexing.py` — URL validation, filters, `.ipynb` parsing, background stages, duplicate `409` protection, rollback behavior, memory bounds
 - `test_chunker.py` — Python AST function/class/method splitting, `SyntaxError` fallback, sliding window overlap
 - `test_vector_store.py` — ChromaDB isolation, incremental upsert, tokenizer (`snake_case`/`camelCase`), BM25, RRF fusion, cache invalidation, concurrency locks
 - `test_local_embeddings_and_groq.py`, `test_rag.py`, `test_rate_limiting.py` — 384-d embeddings, citation validation, retry/backoff, API key redaction
+- `test_security.py` — HTTP request body limits (`413`), per-IP rate limiting (`429`), optional `API_ACCESS_TOKEN` (`401`), repository disk/file/chunk/queue limits, error sanitization
 - `test_analytics.py`, `test_dependency_graph.py`, `test_impact_analysis.py`, `test_evaluator.py`, `test_code_review.py`, `test_main.py` — analytics deduplication, Tarjan cycles, reverse-BFS impact, IR evaluation metrics, grounded review findings, CORS/config routes
 
 ### Frontend Unit Tests & TypeScript Build (`vitest` & `tsc`)
@@ -555,7 +580,7 @@ npm run build
 ```
 
 Verified locally:
-- `npm test` (`vitest run`): **`11 passed`** (`src/api/client.test.ts` covering endpoints, query/path encoding, FastAPI `422` validation formatting, network errors, empty/invalid JSON, and `204` responses).
+- `npm test` (`vitest run`): **`12 passed`** (`src/api/client.test.ts` covering endpoints, `VITE_API_BASE_URL` normalization, query/path encoding, FastAPI `422` validation formatting, network errors, empty/invalid JSON, and `204` responses).
 - `npm run build` (`tsc && vite build`): compiled `2,162` modules cleanly without TypeScript errors.
 
 ---
@@ -591,12 +616,61 @@ The `docs/` directory is currently reserved for visual documentation, and screen
 
 ## 14. Deployment (Next Milestone)
 
-**Status:** This project currently runs as a local development environment (`127.0.0.1:8001` FastAPI backend + `127.0.0.1:5174` Vite development server). **Production cloud deployment is the next milestone** and is not yet provisioned.
+**Status:** Backend deployment is standardized on **Python 3.13 + Railway Railpack** (`backend/railpack.json`) paired with **Vercel** (`frontend/vercel.json`) for the frontend. Railway Railpack is the **only** supported backend deployment method. Live cloud deployment has not yet been executed.
 
-Key engineering steps planned for the production deployment milestone:
+### Target Architecture (Vercel + Railway Railpack + Persistent Volume)
 
-1. **Serve Static Frontend Assets:** Host the compiled `frontend/dist` bundle via a CDN or reverse proxy (Nginx / Caddy / Vercel / Cloudflare Pages) routing `/api/*` and `/health` to the backend.
-2. **Production CORS & Origins:** Update `allow_origins` in `backend/app/main.py` via environment configuration to allow the deployed frontend domain over HTTPS.
-3. **Persistent Volumes & Job State:** Mount durable persistent storage for `CHROMA_PERSIST_DIR` (`chroma_db`) and `EVAL_TELEMETRY_PATH`, and migrate in-memory background ingestion state (`_ingestion_jobs` / `_ingestion_store` in `backend/app/services/ingestor.py`) to a persistent queue/store if scaling beyond a single backend worker process.
-4. **Compute & Model Cache Sizing:** Size container RAM/CPU cleanly for `all-MiniLM-L6-v2` PyTorch inference and pre-bake or mount the Hugging Face model cache (`HF_HOME`) so startup avoids cold network pulls.
-5. **Secrets Management:** Inject `GROQ_API_KEY` exclusively through the hosting platform's secret manager rather than local `.env` files.
+#### Frontend (Vercel)
+- **Root Directory:** `frontend`
+- **Build Command:** `npm run build` (outputs `dist/`, using `frontend/vercel.json` for SPA fallback rewrites without serverless proxying of long-running ingestion requests)
+- **Vercel Environment Variable:**
+  - `VITE_API_BASE_URL=https://<your-railway-service>.up.railway.app`
+
+#### Backend (Railway Railpack — Only Supported Backend Method)
+Deploy directly from **`backend/railpack.json`**, which configures:
+- **Python Version:** `3.13`
+- **Virtual Environment & Path:** Builds `/app/.venv` during `steps.install`, copies `/app/.venv` into the final image (`deploy.inputs`), and adds `/app/.venv/bin` to `PATH` (`deploy.paths`)
+- **CPU-Only PyTorch Installation:** Installs CPU-only `torch` from `https://download.pytorch.org/whl/cpu` first, pins its exact version into a pip constraint file, and installs `backend/requirements.txt` against that constraint so CUDA wheels are not pulled in
+- **Runtime System Dependencies:** Installs `git` via `deploy.aptPackages` alongside Railpack defaults for shallow repository cloning
+- **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8001} --workers 1`
+
+#### Required Railway Service & Volume Settings
+Configure the following platform settings in the Railway Dashboard for the backend service:
+
+| Platform Setting | Value | Rationale |
+|---|---|---|
+| **Root Directory** | `backend` | Points Railpack directly at `backend/railpack.json` and `backend/requirements.txt` |
+| **Builder** | `Railpack` | Uses `backend/railpack.json` as the sole backend build definition |
+| **Replicas** | `1` (One replica) | Required for single-replica Railway Volume attachment and in-process state |
+| **Uvicorn Workers** | `1` (`--workers 1`) | Required because `ChromaVectorStore` (`PersistentClient`), ingestion jobs, and the BM25 LRU cache reside in one process |
+| **Health Check Path** | `/health` | Verifies FastAPI liveness without waiting on background embedding preload |
+| **Health Check Timeout** | `120` seconds | Allows initial startup and Hugging Face model warm-up |
+| **Restart Policy** | `ON_FAILURE` (max retries: `5`) | Automatically recovers from unexpected process crashes |
+| **Railway Volume Mount** | `/data` | Persists ChromaDB (`CHROMA_PERSIST_DIR`), Hugging Face cache (`HF_HOME`), and JSONL telemetry across deploys |
+
+#### Railway Backend Environment Variables
+Set these environment variables in the Railway backend service (keep secrets such as `GROQ_API_KEY` private in Railway Variables; never commit them):
+- `HOST=0.0.0.0`
+- `PORT=8001` *(overridden dynamically when Railway injects `PORT`)*
+- `CORS_ORIGINS=https://<your-vercel-app>.vercel.app`
+- `CHROMA_PERSIST_DIR=/data/chroma_db`
+- `CHROMA_COLLECTION_NAME=codebase_rag_local`
+- `LOCAL_CHROMA_COLLECTION_NAME=codebase_rag_local`
+- `EVAL_TELEMETRY_PATH=/data/chroma_db/eval_telemetry.jsonl`
+- `HF_HOME=/data/huggingface`
+- `EMBEDDING_PROVIDER=local`
+- `GENERATION_PROVIDER=groq`
+- `LOCAL_EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2`
+- `LOCAL_EMBEDDING_BATCH_SIZE=16`
+- `LOCAL_EMBEDDING_THREADS=2`
+- `OMP_NUM_THREADS=2`
+- `MKL_NUM_THREADS=2`
+- `TOKENIZERS_PARALLELISM=false`
+- `PYTHONDONTWRITEBYTECODE=1`
+- `PYTHONUNBUFFERED=1`
+- `PIP_NO_CACHE_DIR=1`
+- `GROQ_API_KEY=<your_groq_api_key>`
+- `GROQ_GENERATION_MODEL=openai/gpt-oss-20b`
+- `RATE_LIMIT_ENABLED=true`
+- `TRUST_PROXY_HEADERS=true`
+- `API_ACCESS_TOKEN=` *(leave unset for public browser deployments, or configure a strong secret token; never place secrets in `VITE_*` variables)*

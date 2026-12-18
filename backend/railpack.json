@@ -1,0 +1,66 @@
+{
+  "$schema": "https://schema.railpack.com",
+  "provider": "python",
+  "packages": {
+    "python": "3.13"
+  },
+  "exclude": [
+    "venv/",
+    ".venv/",
+    "__pycache__/",
+    "*.py[cod]",
+    ".pytest_cache/",
+    ".env",
+    ".env.*",
+    "!.env.example",
+    "chroma_db/",
+    "data/",
+    "repos/",
+    "cloned_repos/",
+    "eval_telemetry.jsonl",
+    "tests/"
+  ],
+  "steps": {
+    "install": {
+      "inputs": [
+        "...",
+        {
+          "local": true,
+          "include": [
+            "requirements.txt"
+          ]
+        }
+      ],
+      "commands": [
+        "python -m venv /app/.venv",
+        {
+          "path": "/app/.venv/bin"
+        },
+        "/app/.venv/bin/pip install --no-cache-dir --upgrade pip",
+        "/app/.venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch",
+        "/app/.venv/bin/python -c \"import torch; print(f'torch=={torch.__version__}')\" > /tmp/torch-constraint.txt",
+        "/app/.venv/bin/pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -c /tmp/torch-constraint.txt -r requirements.txt",
+        "rm -f /tmp/torch-constraint.txt"
+      ]
+    }
+  },
+  "deploy": {
+    "aptPackages": [
+      "...",
+      "git"
+    ],
+    "inputs": [
+      "...",
+      {
+        "step": "install",
+        "include": [
+          "/app/.venv"
+        ]
+      }
+    ],
+    "paths": [
+      "/app/.venv/bin"
+    ],
+    "startCommand": "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8001} --workers 1"
+  }
+}
