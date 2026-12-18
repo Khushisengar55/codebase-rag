@@ -367,3 +367,24 @@ class TestRealTimeIngestionProgress:
         assert exc_info.value.status_code == 500
         assert "Failed to schedule" in exc_info.value.detail
 
+    def test_auto_index_releases_raw_files_and_bounds_stores(self, mini_repo: Path, tmp_path: Path, monkeypatch):
+        """Verify raw ProcessedFile contents are released from _ingestion_store after auto_index=True."""
+        import shutil
+        from app.services import ingestor as ing_mod
+
+        ing_mod._ingestion_store.clear()
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_mem", collection_name="test_mem")
+        emb_svc = create_mock_embedding_service()
+
+        monkeypatch.setattr(ing_mod, "clone_repository", lambda url, target_dir: shutil.copytree(mini_repo, target_dir))
+        monkeypatch.setattr("app.services.pipeline.get_embedding_provider", lambda: emb_svc)
+        monkeypatch.setattr("app.services.pipeline.get_vector_store", lambda **kw: vstore)
+
+        summary = ingest_repository("https://github.com/test/mem_repo.git", auto_index=True)
+        assert summary.indexing_status == "completed"
+        stored = ing_mod.get_ingestion(summary.repo_id)
+        assert stored is not None
+        stored_summary, stored_files = stored
+        assert stored_summary.repo_id == summary.repo_id
+        assert stored_files == []
+

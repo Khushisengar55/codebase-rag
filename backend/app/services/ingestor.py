@@ -15,6 +15,7 @@ Security invariants
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
@@ -310,6 +311,7 @@ def walk_and_collect(
     repo_root: Path,
     max_file_size: int = DEFAULT_MAX_FILE_SIZE,
     progress_callback: Callable[[int, int], None] | None = None,
+    max_files: int | None = None,
 ) -> tuple[list[ProcessedFile], IngestionSummary]:
     """Walk a local directory tree and collect allowed source files.
 
@@ -435,6 +437,10 @@ def walk_and_collect(
                     end_line=max(line_count, 1),
                 )
             )
+            if max_files is not None and len(processed_files) > max_files:
+                raise ValueError(
+                    f"Repository exceeds maximum allowed processed file limit ({max_files} files)."
+                )
             language_counts[language] = language_counts.get(language, 0) + 1
 
             if progress_callback and (len(processed_files) % 20 == 0):
@@ -460,19 +466,63 @@ def walk_and_collect(
 # Top-level ingestion function
 # ---------------------------------------------------------------------------
 
-# In-memory store: repo_id -> (summary, [ProcessedFile])
-_ingestion_store: dict[str, tuple[IngestionSummary, list[ProcessedFile]]] = {}
+MAX_STORED_INGESTIONS: int = 16
+MAX_TRACKED_JOBS: int = 100
+
+# Bounded in-memory metadata store: repo_id -> (summary, optional raw files when unindexed)
+_ingestion_store: OrderedDict[str, tuple[IngestionSummary, list[ProcessedFile]]] = OrderedDict()
 
 # Thread-safe background job tracker & bounded single-worker executor
 # (ensures sequential ChromaDB writes and bounded RAM usage)
 _jobs_lock = threading.Lock()
-_ingestion_jobs: dict[str, IngestionStatusResponse] = {}
+_ingestion_jobs: OrderedDict[str, IngestionStatusResponse] = OrderedDict()
 _active_urls: dict[str, str] = {}
 _ingest_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ingest_worker")
 
 
+def _record_ingestion(
+    repo_id: str,
+    summary: IngestionSummary,
+    processed_files: list[ProcessedFile],
+    retain_files: bool = False,
+) -> None:
+    """Store bounded ingestion metadata while avoiding raw source retention after indexing."""
+    stored_files = processed_files if retain_files else []
+    with _jobs_lock:
+        _ingestion_store[repo_id] = (summary, stored_files)
+        _ingestion_store.move_to_end(repo_id)
+        while len(_ingestion_store) > MAX_STORED_INGESTIONS:
+            _ingestion_store.popitem(last=False)
+
+
+def _prune_terminal_jobs_locked() -> None:
+    """Evict oldest completed/failed jobs when _ingestion_jobs exceeds MAX_TRACKED_JOBS."""
+    while len(_ingestion_jobs) >= MAX_TRACKED_JOBS:
+        evict_id = next(
+            (
+                rid
+                for rid, job in _ingestion_jobs.items()
+                if job.status in ("completed", "failed")
+            ),
+            None,
+        )
+        if evict_id is None:
+            break
+        _ingestion_jobs.pop(evict_id, None)
+
+
+def count_active_ingestion_jobs() -> int:
+    """Return number of currently queued or running background ingestion jobs."""
+    with _jobs_lock:
+        return sum(1 for job in _ingestion_jobs.values() if job.status in ("queued", "running"))
+
+
 class DuplicateIngestionError(RuntimeError):
     """Raised when an ingestion job for the same repository URL is already active."""
+
+
+class IngestionCapacityError(RuntimeError):
+    """Raised when the server active/queued ingestion queue has reached its limit."""
 
 
 def _utc_now_iso() -> str:
@@ -535,6 +585,21 @@ def get_ingestion_status(repo_id: str) -> IngestionStatusResponse | None:
         return job.model_copy(deep=True) if job is not None else None
 
 
+def _directory_size_bytes(root: Path) -> int:
+    """Compute total regular file bytes under *root* safely without following symlinks."""
+    total = 0
+    for dirpath, _, filenames in os.walk(root, followlinks=False):
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                total += fpath.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
 def ingest_repository(
     repo_url: str,
     max_file_size: int = DEFAULT_MAX_FILE_SIZE,
@@ -543,6 +608,9 @@ def ingest_repository(
     vector_store: Any | None = None,
     repo_id: str | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    max_repo_disk_bytes: int | None = None,
+    max_files: int | None = None,
+    max_chunks: int | None = None,
 ) -> IngestionSummary:
     """Full ingestion pipeline: validate URL → clone → walk → collect → chunk → embed → index.
 
@@ -550,6 +618,12 @@ def ingest_repository(
     for the chunking and embedding pipeline to consume.
     If auto_index is True, automatically chunks code and indexes into ChromaDB.
     """
+    from app.config import settings
+
+    disk_limit = settings.max_repo_disk_bytes if max_repo_disk_bytes is None else max_repo_disk_bytes
+    files_limit = settings.max_files_per_repo if max_files is None else max_files
+    chunks_limit = settings.max_chunks_per_repo if max_chunks is None else max_chunks
+
     # 1. Validate
     clean_url = validate_github_url(repo_url)
 
@@ -567,6 +641,12 @@ def ingest_repository(
     try:
         _emit({"current_stage": "cloning", "status": "running", "progress_percentage": 5.0})
         clone_repository(clean_url, clone_dir)
+        if disk_limit > 0:
+            cloned_bytes = _directory_size_bytes(clone_dir)
+            if cloned_bytes > disk_limit:
+                raise ValueError(
+                    f"Cloned repository size ({cloned_bytes} bytes) exceeds maximum allowed limit ({disk_limit} bytes)."
+                )
         _emit({"current_stage": "scanning", "status": "running", "progress_percentage": 12.0})
 
         # 4. Walk and collect
@@ -583,6 +663,7 @@ def ingest_repository(
             clone_dir,
             max_file_size,
             progress_callback=_scan_progress,
+            max_files=files_limit if files_limit > 0 else None,
         )
 
         # 5. Fill in summary fields
@@ -603,8 +684,8 @@ def ingest_repository(
             error=None,
         )
 
-        # 6. Store for downstream pipeline
-        _ingestion_store[repo_id] = (summary, processed_files)
+        # 6. Store lightweight summary before indexing; retain raw files only if auto_index=False
+        _record_ingestion(repo_id, summary, processed_files, retain_files=not auto_index)
 
         # 7. Automatic indexing if requested
         if auto_index:
@@ -620,7 +701,15 @@ def ingest_repository(
             })
 
             chunks = chunk_processed_files(processed_files, repo_id=repo_id)
+            if chunks_limit > 0 and len(chunks) > chunks_limit:
+                processed_files.clear()
+                raise ValueError(
+                    f"Repository generated {len(chunks)} chunks, exceeding maximum allowed limit ({chunks_limit})."
+                )
             summary.total_chunks = len(chunks)
+            # Release raw file strings from RAM immediately once chunks exist
+            processed_files.clear()
+            processed_files = []
             _emit({
                 "current_stage": "parsing",
                 "total_chunks": len(chunks),
@@ -648,7 +737,7 @@ def ingest_repository(
                 try:
                     num_indexed, _ = index_repository_files(
                         repo_id=repo_id,
-                        processed_files=processed_files,
+                        processed_files=[],
                         embedding_service=embedding_service,
                         vector_store=vector_store,
                         precomputed_chunks=chunks,
@@ -755,6 +844,8 @@ def _execute_background_ingestion(repo_id: str, clean_url: str, auto_index: bool
 
 def schedule_ingestion(repo_url: str, auto_index: bool = True) -> IngestionSummary:
     """Validate URL, prevent duplicate concurrent runs, and schedule background ingestion."""
+    from app.config import settings
+
     clean_url = validate_github_url(repo_url)
     repo_id = uuid.uuid4().hex[:12]
 
@@ -767,6 +858,15 @@ def schedule_ingestion(repo_url: str, auto_index: bool = True) -> IngestionSumma
                     f"Ingestion is already in progress for '{clean_url}' (repo_id={existing_id})."
                 )
 
+        active_count = sum(
+            1 for job in _ingestion_jobs.values() if job.status in ("queued", "running")
+        )
+        if settings.max_queued_ingestion_jobs > 0 and active_count >= settings.max_queued_ingestion_jobs:
+            raise IngestionCapacityError(
+                f"Ingestion queue is currently full ({active_count} active jobs). Please try again shortly."
+            )
+
+        _prune_terminal_jobs_locked()
         _ingestion_jobs[repo_id] = IngestionStatusResponse(
             repo_id=repo_id,
             repo_url=clean_url,
@@ -797,7 +897,8 @@ def schedule_ingestion(repo_url: str, auto_index: bool = True) -> IngestionSumma
 
 def get_ingestion(repo_id: str) -> tuple[IngestionSummary, list[ProcessedFile]] | None:
     """Retrieve stored ingestion results by repo_id."""
-    return _ingestion_store.get(repo_id)
+    with _jobs_lock:
+        return _ingestion_store.get(repo_id)
 
 
 def ingest_from_local_dir(
@@ -867,5 +968,5 @@ def ingest_from_local_dir(
                 except Exception:
                     pass
 
-    _ingestion_store[repo_id] = (summary, processed_files)
+    _record_ingestion(repo_id, summary, processed_files, retain_files=not auto_index)
     return summary, processed_files

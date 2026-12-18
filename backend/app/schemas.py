@@ -147,6 +147,7 @@ class ChatResponse(BaseModel):
     retrieved_chunks_count: int = Field(0, description="Total relevant code chunks retrieved from ChromaDB.")
     repo_id: str = Field(..., description="Target repository ID.")
 
+
 # ---------------------------------------------------------------------------
 # Repository Analytics schemas
 # ---------------------------------------------------------------------------
@@ -219,6 +220,7 @@ class RepoAnalyticsResponse(BaseModel):
     available_metrics: list[str] = Field(default_factory=list)
     missing_metrics: list[str] = Field(default_factory=list)
 
+
 # ---------------------------------------------------------------------------
 # Dependency Graph schemas
 # ---------------------------------------------------------------------------
@@ -278,6 +280,7 @@ class RepoGraphResponse(BaseModel):
     circular_dependencies: list[list[str]] = Field(default_factory=list)
     unresolved_imports: list[UnresolvedImport] = Field(default_factory=list)
 
+
 # ---------------------------------------------------------------------------
 # Change Impact Analysis schemas
 # ---------------------------------------------------------------------------
@@ -334,6 +337,7 @@ class ImpactAnalysisResponse(BaseModel):
     potential_semantic_references: list[str] = Field(default_factory=list)
     summary: ImpactSummary = Field(default_factory=ImpactSummary)
     limitations: list[str] = Field(default_factory=list)
+
 
 # ---------------------------------------------------------------------------
 # RAG Evaluation & Telemetry schemas
@@ -414,6 +418,7 @@ class EvalTelemetryMetricsResponse(BaseModel):
     insufficient_evidence_rate: float = 0.0
     search_mode_breakdown: dict[str, int] = Field(default_factory=dict)
     recent_records: list[dict] = Field(default_factory=list)
+
 
 # ---------------------------------------------------------------------------
 # AI Code Review schemas
