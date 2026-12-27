@@ -129,13 +129,28 @@ def _rate_limit_rule(method: str, path: str) -> tuple[str, int, int] | None:
     """Map expensive API endpoints to (scope, limit, window_seconds)."""
     if method != "POST":
         return None
-    if path == "/api/ingest":
+    if path in (
+        "/api/ingest",
+        "/api/ingest/upload",
+        "/api/ingest/upload/sessions",
+        "/api/ingest/upload/finalize",
+    ):
         return ("ingest", settings.ingest_rate_limit_per_hour, 3600)
     if path == "/api/chat":
         return ("chat", settings.chat_rate_limit_per_minute, 60)
     if path in ("/api/analyze/review", "/api/analyze/impact", "/api/eval/run"):
         return ("analysis", settings.analysis_rate_limit_per_minute, 60)
     return None
+
+
+def _max_body_bytes_for_request(method: str, path: str) -> int:
+    """Return the bounded request body ceiling for the target HTTP route."""
+    if method == "POST" and path == "/api/ingest/upload":
+        return max(1024, int(settings.max_upload_body_bytes))
+    if method == "POST" and path == "/api/ingest/upload/batch":
+        # Allow multipart form boundary overhead on top of configurable batch payload limit
+        return max(1024, int(settings.upload_batch_max_bytes) + 1_048_576)
+    return max(1024, int(settings.max_request_body_bytes))
 
 
 async def _send_json_error(
@@ -192,7 +207,7 @@ class ApiProtectionMiddleware:
                 return
 
         # 2. Enforce HTTP request body size ceiling (header check + streaming byte counter)
-        max_bytes = max(1024, int(settings.max_request_body_bytes))
+        max_bytes = _max_body_bytes_for_request(method, path)
         raw_cl = _header_value(headers, "content-length")
         if raw_cl:
             try:

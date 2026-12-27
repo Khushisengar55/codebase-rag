@@ -680,3 +680,366 @@ class TestChatEndpoint:
         assert "FakeSecretKey" not in exc_info.value.detail
         assert "{'stack'" not in exc_info.value.detail
 
+
+# ---------------------------------------------------------------------------
+# Regression Tests — RAG Answer Quality, Simple Language & Citation Grounding
+# ---------------------------------------------------------------------------
+
+class TestRAGAnswerQualityAndCitationGrounding:
+
+    def test_project_purpose_question_prioritizes_readme_and_overview_docs(self, tmp_path: Path):
+        """Project purpose queries should rank README/intro docs above helper code chunks."""
+        from app.services.pipeline import clear_bm25_cache, search_codebase
+
+        clear_bm25_cache()
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_overview", collection_name="test_overview")
+        emb_svc = make_mock_embedding_service()
+
+        helper_chunk = CodeChunk(
+            chunk_id="helper_1",
+            repo_id="overview_repo",
+            file_path="src/utils/project_helper.py",
+            language="Python",
+            symbol_name="get_project_purpose",
+            symbol_type="function",
+            start_line=1,
+            end_line=6,
+            content="def get_project_purpose(project_id):\n    return project_id\n",
+        )
+        test_chunk = CodeChunk(
+            chunk_id="test_1",
+            repo_id="overview_repo",
+            file_path="tests/test_overview.py",
+            language="Python",
+            symbol_name="test_project_purpose",
+            symbol_type="function",
+            start_line=1,
+            end_line=5,
+            content="def test_project_purpose():\n    assert True\n",
+        )
+        readme_chunk = CodeChunk(
+            chunk_id="readme_1",
+            repo_id="overview_repo",
+            file_path="README.md",
+            language="Markdown",
+            symbol_name=None,
+            symbol_type="block",
+            start_line=1,
+            end_line=12,
+            content="# BudgetBuddy\nA simple web tool that tracks monthly expenses in plain folders.\n",
+        )
+        vstore.upsert_chunks([helper_chunk, test_chunk, readme_chunk], [[0.2] * 4] * 3)
+
+        retrieved = search_codebase(
+            query="What is the purpose of this project?",
+            repo_id="overview_repo",
+            top_k=3,
+            embedding_service=emb_svc,
+            vector_store=vstore,
+        )
+        assert retrieved[0].file_path == "README.md"
+
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.return_value = MockGroqResponse(
+            "BudgetBuddy is a simple app that tracks monthly spending [Source 1]."
+        )
+        rag = RAGService(groq_client=mock_groq, embedding_service=emb_svc, vector_store=vstore)
+        response = rag.answer_question("overview_repo", "What is the purpose of this project?", top_k=3)
+
+        assert response.citations[0].file_path == "README.md"
+        assert response.citations[0].start_line == 1
+        assert response.citations[0].end_line == 12
+        _, kwargs = mock_groq.chat.completions.create.call_args
+        assert "overview_doc" in kwargs["messages"][1]["content"]
+        assert "prioritize README" in kwargs["messages"][1]["content"]
+
+    def test_backend_technology_query_prioritizes_manifests_over_frontend_docs(self, tmp_path: Path):
+        """Backend tech stack queries should rank backend manifests and code ahead of frontend API docs."""
+        from app.services.pipeline import clear_bm25_cache, search_codebase
+
+        clear_bm25_cache()
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_stack", collection_name="test_stack")
+        emb_svc = make_mock_embedding_service()
+
+        frontend_doc = CodeChunk(
+            chunk_id="fe_doc",
+            repo_id="stack_repo",
+            file_path="frontend/docs/api-guide.md",
+            language="Markdown",
+            symbol_name=None,
+            symbol_type="block",
+            start_line=1,
+            end_line=15,
+            content="# Frontend Backend API Guide\nLearn how our frontend fetches backend technology endpoints.\n",
+        )
+        frontend_client = CodeChunk(
+            chunk_id="fe_client",
+            repo_id="stack_repo",
+            file_path="frontend/src/api/client.ts",
+            language="TypeScript",
+            symbol_name="fetchBackend",
+            symbol_type="function",
+            start_line=1,
+            end_line=10,
+            content="export async function fetchBackend() { return fetch('/api/health'); }\n",
+        )
+        backend_req = CodeChunk(
+            chunk_id="be_req",
+            repo_id="stack_repo",
+            file_path="backend/requirements.txt",
+            language="Text",
+            symbol_name=None,
+            symbol_type="block",
+            start_line=1,
+            end_line=3,
+            content="fastapi==0.165.0\nuvicorn==0.54.0\nsqlite-utils==3.0\n",
+        )
+        backend_main = CodeChunk(
+            chunk_id="be_main",
+            repo_id="stack_repo",
+            file_path="backend/app/main.py",
+            language="Python",
+            symbol_name="app",
+            symbol_type="block",
+            start_line=1,
+            end_line=5,
+            content="from fastapi import FastAPI\napp = FastAPI()\n",
+        )
+        vstore.upsert_chunks(
+            [frontend_doc, frontend_client, backend_req, backend_main],
+            [[0.2] * 4] * 4,
+        )
+
+        retrieved = search_codebase(
+            query="What is the backend technology?",
+            repo_id="stack_repo",
+            top_k=3,
+            embedding_service=emb_svc,
+            vector_store=vstore,
+        )
+        top_paths = [c.file_path for c in retrieved[:2]]
+        assert "backend/requirements.txt" in top_paths
+        assert "backend/app/main.py" in top_paths
+        assert "frontend/docs/api-guide.md" not in top_paths
+
+    def test_backend_tech_question_rejects_unverified_nitro_prisma_zod_claims(self, tmp_path: Path):
+        """AI must not claim Nitro, Prisma, Zod when snippets only show unrelated frontend docs."""
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_nitro", collection_name="test_nitro")
+        emb_svc = make_mock_embedding_service()
+
+        unrelated_doc = CodeChunk(
+            chunk_id="doc_1",
+            repo_id="fe_only_repo",
+            file_path="frontend/docs/api-client.md",
+            language="Markdown",
+            symbol_name=None,
+            symbol_type="block",
+            start_line=10,
+            end_line=22,
+            content="# API Client\nSend GET requests to `/api/users` from the React UI.\n",
+        )
+        vstore.upsert_chunks([unrelated_doc], [[0.2] * 4])
+
+        # Simulate a hallucinating model that tries to cite the unrelated doc for Nitro/Prisma/Zod
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.return_value = MockGroqResponse(
+            "The backend uses Nitro, Prisma, and Zod [Source 1]."
+        )
+
+        rag = RAGService(groq_client=mock_groq, embedding_service=emb_svc, vector_store=vstore)
+        response = rag.answer_question("fe_only_repo", "What is the backend technology?", top_k=3)
+
+        assert "Nitro" not in response.answer
+        assert "Prisma" not in response.answer
+        assert "Zod" not in response.answer
+        assert INSUFFICIENT_EVIDENCE_PHRASE in response.answer
+        assert response.citations == []
+
+    def test_contrasting_documentation_is_not_treated_as_usage_proof(self, tmp_path: Path):
+        """Negative or contrasting mentions in docs (e.g. 'Unlike Nitro or Prisma...') cannot prove usage."""
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_contrast", collection_name="test_contrast")
+        emb_svc = make_mock_embedding_service()
+
+        comparison_doc = CodeChunk(
+            chunk_id="doc_cmp",
+            repo_id="cmp_repo",
+            file_path="docs/architecture-notes.md",
+            language="Markdown",
+            symbol_name=None,
+            symbol_type="block",
+            start_line=5,
+            end_line=14,
+            content="# Design Notes\nUnlike Nitro or Prisma, this tiny app does not use Zod.\n",
+        )
+        vstore.upsert_chunks([comparison_doc], [[0.2] * 4])
+
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.return_value = MockGroqResponse(
+            "The server runs on Nitro, Prisma, and Zod [Source 1]."
+        )
+
+        rag = RAGService(groq_client=mock_groq, embedding_service=emb_svc, vector_store=vstore)
+        response = rag.answer_question("cmp_repo", "What backend tech stack is used?")
+
+        assert "Nitro" not in response.answer
+        assert "Prisma" not in response.answer
+        assert "Zod" not in response.answer
+        assert INSUFFICIENT_EVIDENCE_PHRASE in response.answer
+        assert response.citations == []
+
+    def test_partial_evidence_keeps_verified_part_and_identifies_unverified(self, tmp_path: Path):
+        """When only part of a composite answer is verified, preserve its citations and flag the rest."""
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_partial", collection_name="test_partial")
+        emb_svc = make_mock_embedding_service()
+
+        pkg = CodeChunk(
+            chunk_id="pkg_1",
+            repo_id="partial_repo",
+            file_path="frontend/package.json",
+            language="JSON",
+            symbol_name=None,
+            symbol_type="block",
+            start_line=1,
+            end_line=6,
+            content='{"dependencies": {"react": "^19.0.0", "vite": "^8.0.0"}}',
+        )
+        fe_doc = CodeChunk(
+            chunk_id="doc_2",
+            repo_id="partial_repo",
+            file_path="frontend/docs/api.md",
+            language="Markdown",
+            symbol_name=None,
+            symbol_type="block",
+            start_line=1,
+            end_line=5,
+            content="Call /api/items to load tasks.\n",
+        )
+        vstore.upsert_chunks([pkg, fe_doc], [[0.2] * 4, [0.2] * 4])
+
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.return_value = MockGroqResponse(
+            "The frontend uses React [Source 1]. The backend uses Prisma and Zod [Source 2]."
+        )
+
+        rag = RAGService(groq_client=mock_groq, embedding_service=emb_svc, vector_store=vstore)
+        response = rag.answer_question("partial_repo", "What frontend and backend technologies are used?", top_k=2)
+
+        assert "React" in response.answer
+        assert "[Source 1]" in response.answer
+        assert "couldn't verify Prisma, Zod from the available repository evidence." in response.answer
+        assert "[Source 2]" not in response.answer
+        assert len(response.citations) == 1
+        assert response.citations[0].file_path == "frontend/package.json"
+        assert response.citations[0].start_line == 1
+        assert response.citations[0].end_line == 6
+
+    def test_insufficient_evidence_phrase_and_legacy_support(self, tmp_path: Path):
+        """Both exact insufficient-evidence wording and legacy wording clear citations properly."""
+        from app.services.rag import LEGACY_INSUFFICIENT_EVIDENCE_PHRASE
+
+        assert INSUFFICIENT_EVIDENCE_PHRASE == "I couldn't verify this from the available repository evidence."
+        rag = RAGService()
+        sample_chunk = make_sample_retrieved_chunk(
+            repo_id="r1", file_path="app.py", start_line=1, end_line=3, content="x = 1\n"
+        )
+
+        ans_new, cits_new = rag._validate_and_extract_citations(
+            f"{INSUFFICIENT_EVIDENCE_PHRASE} [Source 1]",
+            [sample_chunk],
+        )
+        assert ans_new == INSUFFICIENT_EVIDENCE_PHRASE
+        assert cits_new == []
+
+        ans_legacy, cits_legacy = rag._validate_and_extract_citations(
+            LEGACY_INSUFFICIENT_EVIDENCE_PHRASE,
+            [sample_chunk],
+        )
+        assert ans_legacy == LEGACY_INSUFFICIENT_EVIDENCE_PHRASE
+        assert cits_legacy == []
+
+    def test_simple_language_instructions_and_detail_toggle_in_prompts(self, tmp_path: Path):
+        """Prompts enforce plain beginner-friendly English by default and expand only when asked."""
+        from app.services.rag import SYSTEM_INSTRUCTION
+
+        assert "beginner-friendly English" in SYSTEM_INSTRUCTION
+        assert "Short sentences" in SYSTEM_INSTRUCTION or "short sentences" in SYSTEM_INSTRUCTION
+        assert "Explain technical terms briefly" in SYSTEM_INSTRUCTION
+        assert "Avoid unnecessary jargon" in SYSTEM_INSTRUCTION
+
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_style", collection_name="test_style")
+        emb_svc = make_mock_embedding_service()
+        c = CodeChunk(
+            chunk_id="s1",
+            repo_id="style_repo",
+            file_path="backend/app/main.py",
+            language="Python",
+            symbol_name="health",
+            symbol_type="function",
+            start_line=10,
+            end_line=15,
+            content="from fastapi import FastAPI\ndef health():\n    return {'ok': True}\n",
+        )
+        vstore.upsert_chunks([c], [[0.2] * 4])
+
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.return_value = MockGroqResponse(
+            "The app uses FastAPI (a Python web tool) to check health [Source 1]."
+        )
+        rag = RAGService(groq_client=mock_groq, embedding_service=emb_svc, vector_store=vstore)
+
+        res_brief = rag.answer_question("style_repo", "What does health do?")
+        assert "[Source 1]" in res_brief.answer
+        brief_prompt = mock_groq.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+        assert "Keep the explanation brief" in brief_prompt
+
+        rag.answer_question("style_repo", "Explain in detail how health works.")
+        detail_prompt = mock_groq.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+        assert "asked for details" in detail_prompt
+
+    def test_citations_sorted_and_preserve_line_ranges(self, tmp_path: Path):
+        """Citations maintain sorted order matching their Source IDs and preserve exact line ranges."""
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_sort", collection_name="test_sort")
+        emb_svc = make_mock_embedding_service()
+
+        chunks = [
+            CodeChunk(
+                chunk_id="c1",
+                repo_id="sort_repo",
+                file_path="backend/routes.py",
+                language="Python",
+                symbol_name="list_items",
+                symbol_type="function",
+                start_line=12,
+                end_line=28,
+                content="def list_items():\n    return []\n",
+            ),
+            CodeChunk(
+                chunk_id="c2",
+                repo_id="sort_repo",
+                file_path="backend/app.py",
+                language="Python",
+                symbol_name="create_app",
+                symbol_type="function",
+                start_line=40,
+                end_line=55,
+                content="from fastapi import FastAPI\ndef create_app():\n    return FastAPI()\n",
+            ),
+        ]
+        vstore.upsert_chunks(chunks, [[0.2] * 4, [0.2] * 4])
+
+        mock_groq = MagicMock()
+        # Deliberately reference [Source 2] before [Source 1]
+        mock_groq.chat.completions.create.return_value = MockGroqResponse(
+            "FastAPI starts in create_app [Source 2], and routes live in list_items [Source 1]."
+        )
+
+        rag = RAGService(groq_client=mock_groq, embedding_service=emb_svc, vector_store=vstore)
+        response = rag.answer_question("sort_repo", "How are FastAPI routes set up?", top_k=2)
+
+        assert [c.citation_id for c in response.citations] == [1, 2]
+        assert response.citations[0].start_line == 12
+        assert response.citations[0].end_line == 28
+        assert response.citations[1].start_line == 40
+        assert response.citations[1].end_line == 55
+        assert all(c.chunk_id in {"c1", "c2"} for c in response.citations)
+

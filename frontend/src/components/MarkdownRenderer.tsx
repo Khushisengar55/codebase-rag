@@ -48,7 +48,7 @@ export function highlightCodeLine(line: string, lang: string): React.ReactNode[]
         // JSON Key
         const keyText = token.slice(0, -1);
         nodes.push(
-          <span key={match.index} style={{ color: '#38bdf8', fontWeight: 600 }}>
+          <span key={match.index} style={{ color: 'var(--syntax-key)', fontWeight: 600 }}>
             {keyText}
           </span>
         );
@@ -56,21 +56,21 @@ export function highlightCodeLine(line: string, lang: string): React.ReactNode[]
       } else if (token.startsWith('"')) {
         // JSON String
         nodes.push(
-          <span key={match.index} style={{ color: '#34d399' }}>
+          <span key={match.index} style={{ color: 'var(--syntax-string)' }}>
             {token}
           </span>
         );
       } else if (match[2]) {
         // Number
         nodes.push(
-          <span key={match.index} style={{ color: '#fbbf24' }}>
+          <span key={match.index} style={{ color: 'var(--syntax-number)' }}>
             {token}
           </span>
         );
       } else if (match[3]) {
         // Boolean or null
         nodes.push(
-          <span key={match.index} style={{ color: '#c084fc', fontWeight: 600 }}>
+          <span key={match.index} style={{ color: 'var(--syntax-bool)', fontWeight: 600 }}>
             {token}
           </span>
         );
@@ -100,14 +100,14 @@ export function highlightCodeLine(line: string, lang: string): React.ReactNode[]
     if (match[1]) {
       // Comment
       nodes.push(
-        <span key={match.index} style={{ color: '#64748b', fontStyle: 'italic' }}>
+        <span key={match.index} style={{ color: 'var(--syntax-comment)', fontStyle: 'italic' }}>
           {token}
         </span>
       );
     } else if (match[2]) {
       // String
       nodes.push(
-        <span key={match.index} style={{ color: '#34d399' }}>
+        <span key={match.index} style={{ color: 'var(--syntax-string)' }}>
           {token}
         </span>
       );
@@ -115,7 +115,7 @@ export function highlightCodeLine(line: string, lang: string): React.ReactNode[]
       // Identifier or Keyword
       if (keywords.has(token)) {
         nodes.push(
-          <span key={match.index} style={{ color: '#60a5fa', fontWeight: 600 }}>
+          <span key={match.index} style={{ color: 'var(--syntax-keyword)', fontWeight: 600 }}>
             {token}
           </span>
         );
@@ -125,14 +125,14 @@ export function highlightCodeLine(line: string, lang: string): React.ReactNode[]
     } else if (match[4]) {
       // Number
       nodes.push(
-        <span key={match.index} style={{ color: '#fbbf24' }}>
+        <span key={match.index} style={{ color: 'var(--syntax-number)' }}>
           {token}
         </span>
       );
     } else if (match[5]) {
       // Decorator
       nodes.push(
-        <span key={match.index} style={{ color: '#22d3ee', fontWeight: 500 }}>
+        <span key={match.index} style={{ color: 'var(--syntax-decorator)', fontWeight: 500 }}>
           {token}
         </span>
       );
@@ -172,8 +172,8 @@ const CodeBlock: React.FC<{ code: string; language: string }> = ({ code, languag
         margin: '12px 0',
         borderRadius: '8px',
         overflow: 'hidden',
-        border: '1px solid var(--border-subtle)',
-        background: '#090d16',
+        border: '1px solid var(--border-default)',
+        background: 'var(--bg-code-block)',
         fontSize: '0.8125rem',
         boxShadow: 'var(--shadow-sm)',
         maxWidth: '100%',
@@ -186,9 +186,9 @@ const CodeBlock: React.FC<{ code: string; language: string }> = ({ code, languag
           alignItems: 'center',
           justifyContent: 'space-between',
           padding: '6px 12px',
-          background: 'var(--bg-tertiary)',
+          background: 'var(--bg-code-header)',
           borderBottom: '1px solid var(--border-subtle)',
-          color: 'var(--text-muted)',
+          color: 'var(--text-secondary)',
           fontSize: '0.7rem',
           fontWeight: 600,
           textTransform: 'uppercase',
@@ -237,7 +237,7 @@ const CodeBlock: React.FC<{ code: string; language: string }> = ({ code, languag
           maxWidth: '100%',
           fontFamily: 'var(--font-mono)',
           lineHeight: '1.5',
-          color: '#e2e8f0',
+          color: 'var(--syntax-text)',
           whiteSpace: 'pre',
           wordBreak: 'normal',
         }}
@@ -257,6 +257,17 @@ const CodeBlock: React.FC<{ code: string; language: string }> = ({ code, languag
 // ---------------------------------------------------------------------------
 // Inline Markdown Parser (Bold, Italic, Strikethrough, Code, Citations, Links)
 // ---------------------------------------------------------------------------
+
+export function findCitationForMarker(
+  citNum: number,
+  citations?: Citation[]
+): Citation | undefined {
+  if (!citations || citations.length === 0) return undefined;
+  return (
+    citations.find((c) => c.citation_id === citNum) ??
+    citations.find((c, idx) => !c.citation_id && idx + 1 === citNum)
+  );
+}
 
 export function renderInlineMarkdown(
   text: string,
@@ -288,9 +299,7 @@ export function renderInlineMarkdown(
     if (match[1]) {
       // Citation marker: [Source X] or [X]
       const citNum = parseInt(match[2], 10);
-      const matchedCitation = citations?.find(
-        (c, idx) => (c.citation_id === citNum) || (idx + 1 === citNum)
-      );
+      const matchedCitation = findCitationForMarker(citNum, citations);
 
       if (matchedCitation && onSelectCitation) {
         result.push(
@@ -298,31 +307,7 @@ export function renderInlineMarkdown(
             key={`cit-${match.index}`}
             type="button"
             onClick={() => onSelectCitation(matchedCitation)}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px',
-              background: 'rgba(6, 182, 212, 0.12)',
-              border: '1px solid rgba(6, 182, 212, 0.35)',
-              borderRadius: '4px',
-              padding: '1px 6px',
-              margin: '0 3px',
-              color: 'var(--accent-cyan)',
-              fontFamily: 'var(--font-mono)',
-              fontSize: '0.75rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              verticalAlign: 'baseline',
-              transition: 'all 0.15s ease',
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.background = 'rgba(6, 182, 212, 0.25)';
-              e.currentTarget.style.borderColor = 'var(--accent-cyan)';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.background = 'rgba(6, 182, 212, 0.12)';
-              e.currentTarget.style.borderColor = 'rgba(6, 182, 212, 0.35)';
-            }}
+            className="md-citation-btn"
             title={`View ${matchedCitation.file_path}:${matchedCitation.start_line}-${matchedCitation.end_line} in Explorer`}
           >
             <FileCode size={11} style={{ display: 'inline', flexShrink: 0 }} />
@@ -331,20 +316,7 @@ export function renderInlineMarkdown(
         );
       } else {
         result.push(
-          <span
-            key={`cit-${match.index}`}
-            style={{
-              display: 'inline-block',
-              padding: '1px 5px',
-              margin: '0 2px',
-              background: 'rgba(6, 182, 212, 0.1)',
-              borderRadius: '4px',
-              color: 'var(--accent-cyan)',
-              fontFamily: 'var(--font-mono)',
-              fontSize: '0.75rem',
-              fontWeight: 600,
-            }}
-          >
+          <span key={`cit-${match.index}`} className="md-citation-pill">
             [Source {citNum}]
           </span>
         );
@@ -755,7 +727,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                   key={rIdx}
                   style={{
                     borderBottom: rIdx < rowList.length - 1 ? '1px solid var(--border-subtle)' : 'none',
-                    background: rIdx % 2 === 0 ? 'transparent' : 'rgba(255, 255, 255, 0.02)',
+                    background: rIdx % 2 === 0 ? 'transparent' : 'var(--bg-table-stripe)',
                   }}
                 >
                   {row.map((cell, cIdx) => (
@@ -792,7 +764,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
           key={`quote-${elements.length}`}
           style={{
             borderLeft: '3px solid var(--accent-cyan)',
-            background: 'rgba(6, 182, 212, 0.05)',
+            background: 'var(--bg-blockquote)',
             padding: '8px 12px',
             margin: '10px 0',
             borderRadius: '0 6px 6px 0',

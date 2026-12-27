@@ -108,12 +108,57 @@ class Settings:
     # RAG Evaluation Telemetry
     eval_telemetry_path: str = os.getenv("EVAL_TELEMETRY_PATH", "")
 
+    # Persistent Application Data Directory & SQLite Store (separate from ChromaDB)
+    app_data_dir: str = os.getenv("APP_DATA_DIR", "./data")
+    sqlite_db_path: str = os.getenv("SQLITE_DB_PATH", "")
+
+    # User Authentication & Signed JWT Settings (separate from API_ACCESS_TOKEN)
+    auth_secret_key: str = os.getenv("AUTH_SECRET_KEY", "")
+    auth_access_token_expire_minutes: int = int(
+        os.getenv("AUTH_ACCESS_TOKEN_EXPIRE_MINUTES", "1440")
+    )
+    password_reset_token_expire_minutes: int = int(
+        os.getenv("PASSWORD_RESET_TOKEN_EXPIRE_MINUTES", "30")
+    )
+    frontend_base_url: str = os.getenv("FRONTEND_BASE_URL", "http://localhost:5174")
+
+    # Configurable SMTP Email Delivery Settings (for Forgot Password reset links)
+    smtp_host: str = os.getenv("SMTP_HOST", "")
+    smtp_port: int = int(os.getenv("SMTP_PORT", "587"))
+    smtp_username: str = os.getenv("SMTP_USERNAME", "")
+    smtp_password: str = os.getenv("SMTP_PASSWORD", "")
+    smtp_from_email: str = os.getenv("SMTP_FROM_EMAIL", "")
+    smtp_use_tls: bool = (
+        os.getenv("SMTP_USE_TLS", "true").strip().lower() in ("1", "true", "yes", "on")
+    )
+    smtp_use_ssl: bool = (
+        os.getenv("SMTP_USE_SSL", "false").strip().lower() in ("1", "true", "yes", "on")
+    )
+    smtp_timeout_seconds: int = int(os.getenv("SMTP_TIMEOUT_SECONDS", "10"))
+
     # Request, Repository & Abuse Protection Limits
     max_request_body_bytes: int = int(os.getenv("MAX_REQUEST_BODY_BYTES", "1048576"))
-    max_repo_disk_bytes: int = int(os.getenv("MAX_REPO_DISK_BYTES", "104857600"))
-    max_files_per_repo: int = int(os.getenv("MAX_FILES_PER_REPO", "2000"))
-    max_chunks_per_repo: int = int(os.getenv("MAX_CHUNKS_PER_REPO", "10000"))
+    max_upload_body_bytes: int = int(
+        os.getenv("MAX_UPLOAD_BODY_BYTES", "104857600")
+    )
+    upload_batch_max_files: int = int(os.getenv("UPLOAD_BATCH_MAX_FILES", "100"))
+    upload_batch_max_bytes: int = int(os.getenv("UPLOAD_BATCH_MAX_BYTES", "26214400"))
+    max_upload_total_bytes: int = int(
+        os.getenv("MAX_UPLOAD_TOTAL_BYTES", os.getenv("MAX_REPO_DISK_BYTES", "536870912"))
+    )
+    upload_session_ttl_seconds: int = int(os.getenv("UPLOAD_SESSION_TTL_SECONDS", "3600"))
+    max_repo_disk_bytes: int = int(os.getenv("MAX_REPO_DISK_BYTES", "536870912"))
+    max_files_per_repo: int = int(os.getenv("MAX_FILES_PER_REPO", "20000"))
+    max_chunks_per_repo: int = int(os.getenv("MAX_CHUNKS_PER_REPO", "40000"))
+    max_file_size_bytes: int = int(os.getenv("MAX_FILE_SIZE_BYTES", "500000"))
+    min_free_disk_bytes: int = int(os.getenv("MIN_FREE_DISK_BYTES", "2147483648"))
+    ingest_file_batch_size: int = int(os.getenv("INGEST_FILE_BATCH_SIZE", "64"))
     max_queued_ingestion_jobs: int = int(os.getenv("MAX_QUEUED_INGESTION_JOBS", "5"))
+
+    # Dynamic Chat Context Budgets
+    default_chat_top_k: int = int(os.getenv("DEFAULT_CHAT_TOP_K", "20"))
+    max_chat_top_k: int = int(os.getenv("MAX_CHAT_TOP_K", "50"))
+    chat_context_token_budget: int = int(os.getenv("CHAT_CONTEXT_TOKEN_BUDGET", "6000"))
 
     rate_limit_enabled: bool = (
         os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
@@ -140,6 +185,15 @@ class Settings:
     def has_groq_api_key(self) -> bool:
         """Check if GROQ_API_KEY has been configured."""
         return bool(self.groq_api_key and self.groq_api_key != "your_groq_api_key_here")
+
+    @property
+    def resolved_sqlite_db_path(self) -> Path:
+        """Return the SQLite database file path outside ChromaDB collection directories."""
+        explicit = (self.sqlite_db_path or "").strip()
+        if explicit:
+            return Path(explicit)
+        base_dir = (self.app_data_dir or "./data").strip() or "./data"
+        return Path(base_dir) / "codebase_rag.sqlite3"
 
 
 # Singleton instance for easy import across the application

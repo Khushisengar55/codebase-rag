@@ -90,20 +90,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               type="button"
               onClick={() => onSearchModeChange(mode)}
               disabled={isLoading}
-              style={{
-                padding: '4px 10px',
-                borderRadius: '6px',
-                fontSize: '0.75rem',
-                fontWeight: 600,
-                cursor: isLoading ? 'not-allowed' : 'pointer',
-                border:
-                  searchMode === mode
-                    ? '1px solid rgba(6, 182, 212, 0.5)'
-                    : '1px solid var(--border-subtle)',
-                background:
-                  searchMode === mode ? 'rgba(6, 182, 212, 0.14)' : 'var(--bg-tertiary)',
-                color: searchMode === mode ? 'var(--accent-cyan)' : 'var(--text-secondary)',
-              }}
+              className={`pill-toggle-btn ${searchMode === mode ? 'active' : ''}`}
             >
               {mode === 'hybrid' ? 'Hybrid (BM25 + Vector)' : 'Semantic Only'}
             </button>
@@ -121,7 +108,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           flexDirection: 'column',
           gap: '20px',
           padding: '24px',
-          background: 'var(--bg-secondary)',
+          background: 'var(--bg-chat-stream)',
         }}
       >
         {!activeRepo ? (
@@ -138,7 +125,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               No Active Repository Selected
             </h3>
             <p style={{ fontSize: '0.8125rem', marginTop: '6px' }}>
-              Please analyze a GitHub repository in the Repository Analyzer before asking questions.
+              Please analyze a GitHub repository or upload a local project folder in the Repository Analyzer before asking questions.
             </p>
           </div>
         ) : !isIndexReady ? (
@@ -184,22 +171,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
               }}
             >
               {[
-                'How is CORS configured for the frontend?',
-                'Where is the repository ingestion logic implemented?',
-                'How does AST function and class chunking work?',
+                'What is the complete project about and how is it structured?',
+                'How do the frontend and backend communicate?',
+                'How does CORS, security, or ingestion pipeline work?',
               ].map((example) => (
                 <button
                   key={example}
+                  type="button"
                   onClick={() => setInputQuestion(example)}
+                  className="explorer-node-btn"
                   style={{
-                    background: 'var(--bg-tertiary)',
-                    border: '1px solid var(--border-subtle)',
-                    padding: '8px 12px',
-                    borderRadius: '6px',
+                    justifyContent: 'flex-start',
+                    padding: '9px 12px',
                     color: 'var(--text-secondary)',
                     fontSize: '0.75rem',
-                    cursor: 'pointer',
-                    textAlign: 'left',
                   }}
                 >
                   💡 "{example}"
@@ -223,8 +208,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   width: '32px',
                   height: '32px',
                   borderRadius: '50%',
-                  background: msg.role === 'user' ? 'var(--accent-blue)' : msg.isError ? 'var(--accent-rose)' : 'var(--bg-tertiary)',
+                  background: msg.role === 'user' ? 'var(--bg-user-bubble)' : msg.isError ? 'var(--accent-rose)' : 'var(--bg-glass-strong)',
                   border: msg.role === 'assistant' ? '1px solid var(--border-subtle)' : 'none',
+                  boxShadow: msg.role === 'user' ? 'var(--glow-cyan)' : 'var(--shadow-sm)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
@@ -249,10 +235,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
               >
                 <div
                   style={{
-                    background: msg.role === 'user' ? 'var(--accent-blue)' : msg.isError ? 'rgba(244, 63, 94, 0.1)' : 'var(--bg-card)',
-                    border: msg.role === 'user' ? 'none' : msg.isError ? '1px solid rgba(244, 63, 94, 0.3)' : '1px solid var(--border-subtle)',
+                    background: msg.role === 'user' ? 'var(--bg-user-bubble)' : msg.isError ? 'var(--accent-rose-soft)' : 'var(--bg-glass-strong)',
+                    border: msg.role === 'user' ? 'none' : msg.isError ? '1px solid var(--border-rose)' : '1px solid var(--border-default)',
+                    boxShadow: msg.role === 'user' ? 'var(--glow-cyan)' : 'var(--shadow-sm)',
                     padding: '12px 18px',
-                    borderRadius: '10px',
+                    borderRadius: '12px',
                     color: msg.role === 'user' ? '#fff' : msg.isError ? 'var(--accent-rose)' : 'var(--text-primary)',
                     fontSize: '0.875rem',
                     lineHeight: '1.6',
@@ -280,28 +267,60 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     </div>
                   ) : (
                     <div>
-                      <div
-                        style={{
-                          fontSize: '0.7rem',
-                          color: 'var(--text-muted)',
-                          marginBottom: '8px',
-                          paddingBottom: '6px',
-                          borderBottom: '1px solid var(--border-subtle)',
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          flexWrap: 'wrap',
-                          gap: '6px',
-                        }}
-                      >
-                        <span>
-                          Generated Explanation •{' '}
-                          {msg.searchMode === 'semantic' ? 'Semantic Search' : 'Hybrid Search'}
-                        </span>
-                        <span>
-                          {msg.retrievedCount ?? 0}{' '}
-                          {(msg.retrievedCount ?? 0) === 1 ? 'chunk' : 'chunks'} retrieved
-                        </span>
-                      </div>
+                      {(() => {
+                        const fileCount =
+                          typeof msg.distinctFilesCount === 'number'
+                            ? msg.distinctFilesCount
+                            : new Set((msg.citations || []).map((c) => c.file_path)).size;
+                        const scopeLabel =
+                          msg.evidenceScope === 'project_level'
+                            ? 'Project-Level Evidence'
+                            : msg.evidenceScope === 'insufficient'
+                            ? 'Insufficient Evidence'
+                            : 'Partial Evidence';
+                        const scopeColor =
+                          msg.evidenceScope === 'project_level'
+                            ? 'var(--accent-emerald)'
+                            : msg.evidenceScope === 'insufficient'
+                            ? 'var(--accent-rose)'
+                            : 'var(--accent-amber)';
+                        return (
+                          <div
+                            style={{
+                              fontSize: '0.7rem',
+                              color: 'var(--text-muted)',
+                              marginBottom: '8px',
+                              paddingBottom: '6px',
+                              borderBottom: '1px solid var(--border-subtle)',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              flexWrap: 'wrap',
+                              gap: '6px',
+                            }}
+                          >
+                            <span>
+                              Generated Explanation •{' '}
+                              {msg.searchMode === 'semantic' ? 'Semantic Search' : 'Hybrid Search'}
+                            </span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              <span>
+                                {msg.retrievedCount ?? 0}{' '}
+                                {(msg.retrievedCount ?? 0) === 1 ? 'chunk' : 'chunks'} across{' '}
+                                {fileCount} {fileCount === 1 ? 'file' : 'files'}
+                              </span>
+                              <span
+                                style={{
+                                  color: scopeColor,
+                                  fontWeight: 600,
+                                }}
+                              >
+                                • {scopeLabel}
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })()}
                       <MarkdownRenderer
                         content={msg.content}
                         citations={msg.citations}
@@ -364,18 +383,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <div
                           key={c.chunk_id || idx}
                           onClick={() => onSelectCitation(c)}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            padding: '6px 10px',
-                            background: 'var(--bg-input)',
-                            border: '1px solid var(--border-subtle)',
-                            borderRadius: '6px',
-                            fontSize: '0.75rem',
-                            cursor: 'pointer',
-                            transition: 'border-color 0.15s ease',
-                          }}
+                          className="citation-card"
                         >
                           <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)' }}>
                             [{c.citation_id || idx + 1}] {c.file_path}

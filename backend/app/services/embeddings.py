@@ -23,6 +23,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 from typing import Any, Sequence
 
@@ -199,12 +200,14 @@ class LocalEmbeddingService(BaseEmbeddingProvider):
         texts: list[str],
         batch_size: int,
     ) -> Any:
-        """Run model.encode inside torch.inference_mode() when torch is available."""
-        try:
-            import torch
-
-            ctx = torch.inference_mode()
-        except Exception:
+        """Run model.encode inside torch.inference_mode() when PyTorch is loaded."""
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            try:
+                ctx = torch_mod.inference_mode()
+            except Exception:
+                ctx = nullcontext()
+        else:
             ctx = nullcontext()
 
         with ctx:

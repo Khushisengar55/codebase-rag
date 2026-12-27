@@ -21,6 +21,56 @@ export interface IngestRequest {
   repo_url: string;
 }
 
+export type IngestionSourceMode = 'github' | 'local';
+
+export interface LocalUploadFileItem {
+  file: File;
+  relativePath: string;
+}
+
+export interface UploadSessionCreateRequest {
+  folder_name?: string;
+  total_files: number;
+  total_bytes: number;
+}
+
+export interface UploadSessionResponse {
+  session_id: string;
+  folder_name: string;
+  status: 'open' | 'finalized' | 'cancelled' | 'failed';
+  expected_total_files: number;
+  expected_total_bytes: number;
+  uploaded_files_count: number;
+  staged_files_count: number;
+  ignored_files_count: number;
+  uploaded_bytes: number;
+  completed_batches: number[];
+  max_batch_files: number;
+  max_batch_bytes: number;
+  max_total_files: number;
+  max_total_bytes: number;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface UploadBatchResponse {
+  session_id: string;
+  batch_index: number;
+  batch_files_received: number;
+  batch_files_staged: number;
+  batch_files_ignored: number;
+  batch_bytes_received: number;
+  uploaded_files_count: number;
+  staged_files_count: number;
+  ignored_files_count: number;
+  uploaded_bytes: number;
+  already_committed: boolean;
+}
+
+export interface UploadSessionFinalizeRequest {
+  session_id: string;
+}
+
 export type IngestionStage =
   | 'queued'
   | 'cloning'
@@ -68,10 +118,17 @@ export interface ChatRequest {
   search_mode?: SearchMode;
 }
 
+export type EvidenceScope = 'project_level' | 'partial' | 'insufficient';
+
 export interface ChatResponse {
   answer: string;
   citations: Citation[];
   retrieved_chunks_count: number;
+  distinct_files_count?: number;
+  evidence_scope?: EvidenceScope;
+  query_intent?: string;
+  retrieval_passes?: number;
+  context_tokens_used?: number;
   repo_id: string;
 }
 
@@ -82,6 +139,10 @@ export interface ChatMessage {
   timestamp: string;
   citations?: Citation[];
   retrievedCount?: number;
+  distinctFilesCount?: number;
+  evidenceScope?: EvidenceScope;
+  queryIntent?: string;
+  retrievalPasses?: number;
   searchMode?: SearchMode;
   failedQuestion?: string;
   isError?: boolean;
@@ -346,4 +407,109 @@ export interface CodeReviewResponse {
   insufficient_evidence: boolean;
   limitations: string[];
   execution_metadata: Record<string, string | number>;
+}
+
+// ---------------------------------------------------------------------------
+// Project-Level Understanding & Hierarchical Overview
+// ---------------------------------------------------------------------------
+
+export interface FileSummaryItem {
+  file_path: string;
+  language: string;
+  role: string;
+  line_span: [number, number];
+  chunk_count: number;
+  key_symbols: string[];
+  summary: string;
+  chunk_id: string;
+}
+
+export interface ModuleSummaryItem {
+  module_path: string;
+  file_count: number;
+  languages: string[];
+  key_files: string[];
+  key_symbols: string[];
+  internal_dependencies: string[];
+  external_dependencies: string[];
+  summary: string;
+  citations: Citation[];
+}
+
+export interface ProjectInventory {
+  total_eligible_files: number;
+  total_chunks: number;
+  directory_tree: string[];
+  languages: Record<string, number>;
+  file_extensions: Record<string, number>;
+  main_modules: string[];
+  important_symbols: string[];
+  dependency_manifests: string[];
+  config_files: string[];
+  documentation_files: string[];
+  entry_points: string[];
+  internal_dependency_edges: number;
+  external_packages: string[];
+}
+
+export interface ProjectOverviewResponse {
+  repository_id: string;
+  repo_fingerprint: string;
+  generated_at: string;
+  summarization_mode: 'hierarchical_llm' | 'hierarchical_structural';
+  project_purpose: string;
+  architecture_overview: string;
+  frontend_technologies: string[];
+  backend_technologies: string[];
+  database_technologies: string[];
+  api_structure: string[];
+  important_workflows: string[];
+  inventory: ProjectInventory;
+  module_summaries: ModuleSummaryItem[];
+  file_summaries: FileSummaryItem[];
+  limitations: string[];
+  citations: Citation[];
+}
+
+export type AuthViewMode = 'login' | 'signup' | 'forgot-password' | 'reset-password';
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  full_name: string;
+  bio: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuthTokenResponse {
+  access_token: string;
+  token_type: 'bearer';
+  expires_in: number;
+  user: UserProfile;
+}
+
+export interface SignupPayload {
+  email: string;
+  password: string;
+  full_name: string;
+}
+
+export interface LoginPayload {
+  email: string;
+  password: string;
+}
+
+export interface ForgotPasswordPayload {
+  email: string;
+}
+
+export interface ResetPasswordPayload {
+  token: string;
+  new_password: string;
+}
+
+export interface MessageResponse {
+  message: string;
 }

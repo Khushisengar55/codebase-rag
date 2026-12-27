@@ -1,8 +1,130 @@
 """Pydantic models for API request and response schemas."""
 
+import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _normalize_and_validate_email(value: str) -> str:
+    normalized = value.strip().lower()
+    if not normalized or not _EMAIL_PATTERN.match(normalized):
+        raise ValueError("Please provide a valid email address.")
+    return normalized
+
+
+def _validate_non_blank_password(value: str) -> str:
+    if not value or not value.strip():
+        raise ValueError("Password cannot be empty or whitespace only.")
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Authentication & User schemas
+# ---------------------------------------------------------------------------
+
+class SignupRequest(BaseModel):
+    """Request body for POST /api/auth/signup."""
+
+    email: str = Field(..., min_length=3, max_length=254, description="Unique user email address.")
+    password: str = Field(..., min_length=8, max_length=128, description="Account password (8-128 chars).")
+    full_name: str = Field(..., min_length=1, max_length=120, description="User display name.")
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return _normalize_and_validate_email(value)
+
+    @field_validator("full_name")
+    @classmethod
+    def _validate_full_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Full name cannot be empty.")
+        return cleaned
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        return _validate_non_blank_password(value)
+
+
+class LoginRequest(BaseModel):
+    """Request body for POST /api/auth/login."""
+
+    email: str = Field(..., min_length=3, max_length=254, description="Registered email address.")
+    password: str = Field(..., min_length=1, max_length=128, description="Account password.")
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return _normalize_and_validate_email(value)
+
+
+class ForgotPasswordRequest(BaseModel):
+    """Request body for POST /api/auth/forgot-password."""
+
+    email: str = Field(..., min_length=3, max_length=254, description="Registered email address.")
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return _normalize_and_validate_email(value)
+
+
+class ResetPasswordRequest(BaseModel):
+    """Request body for POST /api/auth/reset-password."""
+
+    token: str = Field(..., min_length=1, max_length=512, description="Single-use password reset token.")
+    new_password: str = Field(
+        ...,
+        min_length=8,
+        max_length=128,
+        description="New account password (8-128 chars).",
+    )
+
+    @field_validator("token")
+    @classmethod
+    def _validate_token(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Reset token must not be empty.")
+        return cleaned
+
+    @field_validator("new_password")
+    @classmethod
+    def _validate_new_password(cls, value: str) -> str:
+        return _validate_non_blank_password(value)
+
+
+class MessageResponse(BaseModel):
+    """Generic status message response."""
+
+    message: str
+
+
+class UserResponse(BaseModel):
+    """Public representation of an authenticated user (never includes password hash)."""
+
+    id: str
+    email: str
+    full_name: str
+    bio: str = ""
+    is_active: bool = True
+    created_at: str
+    updated_at: str
+
+
+class AuthTokenResponse(BaseModel):
+    """JWT access token response returned on signup and login."""
+
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int = Field(..., description="Token lifetime in seconds.")
+    user: UserResponse
 
 
 # ---------------------------------------------------------------------------
@@ -48,7 +170,7 @@ class IngestionStatusResponse(BaseModel):
     repo_url: str = Field(..., description="The repository URL being ingested.")
     current_stage: str = Field(
         "queued",
-        description="Current stage: queued | cloning | scanning | parsing | embedding | indexing | completed | failed.",
+        description="Current stage: queued | cloning | scanning | parsing | embedding | indexing | summarizing | completed | failed.",
     )
     status: str = Field(
         "queued",
@@ -64,6 +186,57 @@ class IngestionStatusResponse(BaseModel):
     started_at: str | None = Field(None, description="UTC ISO-8601 timestamp when job was scheduled.")
     completed_at: str | None = Field(None, description="UTC ISO-8601 timestamp when job finished.")
     summary: IngestionSummary | None = Field(None, description="Final summary once completed.")
+
+
+class UploadSessionCreateRequest(BaseModel):
+    """Request body for POST /api/ingest/upload/sessions."""
+
+    folder_name: str | None = Field(None, description="Display name of the local project folder.")
+    total_files: int = Field(..., ge=1, description="Total eligible files planned for upload.")
+    total_bytes: int = Field(..., ge=0, description="Total size in bytes of eligible upload files.")
+
+
+class UploadSessionResponse(BaseModel):
+    """State snapshot for a resumable batched folder upload session."""
+
+    session_id: str
+    folder_name: str
+    status: Literal["open", "finalized", "cancelled", "failed"] = "open"
+    expected_total_files: int
+    expected_total_bytes: int
+    uploaded_files_count: int = 0
+    staged_files_count: int = 0
+    ignored_files_count: int = 0
+    uploaded_bytes: int = 0
+    completed_batches: list[int] = Field(default_factory=list)
+    max_batch_files: int
+    max_batch_bytes: int
+    max_total_files: int
+    max_total_bytes: int
+    created_at: str
+    expires_at: str
+
+
+class UploadBatchResponse(BaseModel):
+    """Response returned after validating and staging a single upload batch."""
+
+    session_id: str
+    batch_index: int
+    batch_files_received: int
+    batch_files_staged: int
+    batch_files_ignored: int
+    batch_bytes_received: int
+    uploaded_files_count: int
+    staged_files_count: int
+    ignored_files_count: int
+    uploaded_bytes: int
+    already_committed: bool = False
+
+
+class UploadSessionFinalizeRequest(BaseModel):
+    """Request body for POST /api/ingest/upload/finalize."""
+
+    session_id: str = Field(..., min_length=1, description="Upload session identifier to finalize.")
 
 
 class ProcessedFile(BaseModel):
@@ -132,7 +305,12 @@ class ChatRequest(BaseModel):
 
     repo_id: str = Field(..., description="Target repository ID to query.")
     question: str = Field(..., description="Natural language question about the codebase.")
-    top_k: int = Field(5, ge=1, le=20, description="Maximum number of code chunks to retrieve.")
+    top_k: int | None = Field(
+        None,
+        ge=1,
+        le=50,
+        description="Optional cap on retrieved code chunks; dynamically sized when omitted.",
+    )
     search_mode: Literal["hybrid", "semantic"] | None = Field(
         None,
         description="Retrieval mode: 'hybrid' (BM25 + dense RRF) or 'semantic' (dense vector only).",
@@ -144,8 +322,86 @@ class ChatResponse(BaseModel):
 
     answer: str = Field(..., description="Grounded answer to the question.")
     citations: list[Citation] = Field(default_factory=list, description="Verified source code citations.")
-    retrieved_chunks_count: int = Field(0, description="Total relevant code chunks retrieved from ChromaDB.")
+    retrieved_chunks_count: int = Field(0, description="Total relevant code chunks used in context.")
+    distinct_files_count: int = Field(0, description="Number of distinct source files represented in context.")
+    evidence_scope: Literal["project_level", "partial", "insufficient"] = Field(
+        "partial",
+        description="Scope of supporting evidence: project_level | partial | insufficient.",
+    )
+    query_intent: str = Field("general", description="Detected query intent driving retrieval.")
+    retrieval_passes: int = Field(1, description="Number of controlled retrieval passes executed.")
+    context_tokens_used: int = Field(0, description="Approximate token count packed into model context.")
     repo_id: str = Field(..., description="Target repository ID.")
+
+
+# ---------------------------------------------------------------------------
+# Project-Level Understanding & Hierarchical Summarization schemas
+# ---------------------------------------------------------------------------
+
+class FileSummaryItem(BaseModel):
+    """Level-1 summary for an individual source file or file group."""
+
+    file_path: str
+    language: str
+    role: str
+    line_span: tuple[int, int] = (1, 1)
+    chunk_count: int = 0
+    key_symbols: list[str] = Field(default_factory=list)
+    summary: str = ""
+    chunk_id: str = ""
+
+
+class ModuleSummaryItem(BaseModel):
+    """Level-2 hierarchical summary aggregated for a logical module or directory."""
+
+    module_path: str
+    file_count: int = 0
+    languages: list[str] = Field(default_factory=list)
+    key_files: list[str] = Field(default_factory=list)
+    key_symbols: list[str] = Field(default_factory=list)
+    internal_dependencies: list[str] = Field(default_factory=list)
+    external_dependencies: list[str] = Field(default_factory=list)
+    summary: str = ""
+    citations: list[Citation] = Field(default_factory=list)
+
+
+class ProjectInventory(BaseModel):
+    """Complete verified structural inventory for an indexed repository."""
+
+    total_eligible_files: int = 0
+    total_chunks: int = 0
+    directory_tree: list[str] = Field(default_factory=list)
+    languages: dict[str, int] = Field(default_factory=dict)
+    file_extensions: dict[str, int] = Field(default_factory=dict)
+    main_modules: list[str] = Field(default_factory=list)
+    important_symbols: list[str] = Field(default_factory=list)
+    dependency_manifests: list[str] = Field(default_factory=list)
+    config_files: list[str] = Field(default_factory=list)
+    documentation_files: list[str] = Field(default_factory=list)
+    entry_points: list[str] = Field(default_factory=list)
+    internal_dependency_edges: int = 0
+    external_packages: list[str] = Field(default_factory=list)
+
+
+class ProjectOverviewResponse(BaseModel):
+    """Level-3 repository-isolated whole-project understanding & hierarchical summary."""
+
+    repository_id: str
+    repo_fingerprint: str = ""
+    generated_at: str = ""
+    summarization_mode: Literal["hierarchical_llm", "hierarchical_structural"] = "hierarchical_structural"
+    project_purpose: str = ""
+    architecture_overview: str = ""
+    frontend_technologies: list[str] = Field(default_factory=list)
+    backend_technologies: list[str] = Field(default_factory=list)
+    database_technologies: list[str] = Field(default_factory=list)
+    api_structure: list[str] = Field(default_factory=list)
+    important_workflows: list[str] = Field(default_factory=list)
+    inventory: ProjectInventory = Field(default_factory=ProjectInventory)
+    module_summaries: list[ModuleSummaryItem] = Field(default_factory=list)
+    file_summaries: list[FileSummaryItem] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    citations: list[Citation] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

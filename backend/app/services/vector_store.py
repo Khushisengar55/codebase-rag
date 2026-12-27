@@ -48,12 +48,18 @@ class ChromaVectorStore:
         self._repo_versions: dict[str, int] = {}
 
     def _bump_repo_version(self, repo_id: str) -> None:
-        """Increment local mutation version and invalidate cached BM25 index for repo_id."""
+        """Increment local mutation version and invalidate cached BM25 & project summary caches for repo_id."""
         self._repo_versions[repo_id] = self._repo_versions.get(repo_id, 0) + 1
         try:
             from app.services.pipeline import invalidate_bm25_cache
 
             invalidate_bm25_cache(repo_id, self._collection_name)
+        except Exception:
+            pass
+        try:
+            from app.services.project_understanding import invalidate_project_summary
+
+            invalidate_project_summary(repo_id, self._collection_name, self._persist_dir)
         except Exception:
             pass
 
@@ -218,6 +224,7 @@ class ChromaVectorStore:
             self._collection.delete(ids=ids)
             self._bump_repo_version(repo_id)
             return len(ids)
+        self._bump_repo_version(repo_id)
         return 0
 
     def get_existing_chunk_ids(self, repo_id: str) -> set[str]:

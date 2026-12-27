@@ -21,6 +21,7 @@ import {
 import {
   IngestionSummary,
   NavTab,
+  ProjectOverviewResponse,
   RepoAnalyticsResponse,
   EvalTelemetryMetricsResponse,
   EvalRunResponse,
@@ -36,22 +37,22 @@ interface DashboardViewProps {
 }
 
 const CHART_PALETTE = [
-  'var(--accent-cyan)',
-  'var(--accent-violet)',
-  'var(--accent-blue)',
-  'var(--accent-emerald)',
-  'var(--accent-amber)',
-  'var(--accent-indigo)',
+  'var(--chart-cyan)',
+  'var(--chart-violet)',
+  'var(--chart-blue)',
+  'var(--chart-emerald)',
+  'var(--chart-amber)',
+  'var(--chart-indigo)',
 ];
 
 const LANGUAGE_COLOR_MAP: Record<string, string> = {
-  python: 'var(--accent-cyan)',
-  'jupyter notebook': 'var(--accent-amber)',
-  typescript: 'var(--accent-violet)',
-  javascript: 'var(--accent-blue)',
-  markdown: 'var(--accent-emerald)',
-  json: 'var(--accent-indigo)',
-  yaml: 'var(--accent-violet)',
+  python: 'var(--chart-cyan)',
+  'jupyter notebook': 'var(--chart-amber)',
+  typescript: 'var(--chart-violet)',
+  javascript: 'var(--chart-blue)',
+  markdown: 'var(--chart-emerald)',
+  json: 'var(--chart-indigo)',
+  yaml: 'var(--chart-violet)',
 };
 
 function getLanguageColor(language: string, index: number): string {
@@ -68,6 +69,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [analytics, setAnalytics] = useState<RepoAnalyticsResponse | null>(null);
   const [isLoadingAnalytics, setIsLoadingAnalytics] = useState(false);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const [overview, setOverview] = useState<ProjectOverviewResponse | null>(null);
+  const [isLoadingOverview, setIsLoadingOverview] = useState(false);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
 
   // Saved RAG Telemetry state (GET /api/eval/metrics)
   const [evalMetrics, setEvalMetrics] = useState<EvalTelemetryMetricsResponse | null>(null);
@@ -228,27 +232,54 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   }, []);
 
+  const fetchOverview = useCallback(async (repoId: string, refresh: boolean = false, isCancelled?: () => boolean) => {
+    setIsLoadingOverview(true);
+    setOverviewError(null);
+    try {
+      const data = await apiClient.getProjectOverview(repoId, refresh);
+      if (isCancelled?.() || !isMountedRef.current || activeRepoIdRef.current !== repoId) return;
+      setOverview(data);
+    } catch (err: any) {
+      if (isCancelled?.() || !isMountedRef.current || activeRepoIdRef.current !== repoId) return;
+      setOverviewError(
+        err instanceof ApiError
+          ? err.message
+          : err?.message || 'Failed to load hierarchical project overview.'
+      );
+      setOverview(null);
+    } finally {
+      if (!isCancelled?.() && isMountedRef.current) {
+        setIsLoadingOverview(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!activeRepo || activeRepo.indexing_status !== 'completed') {
       setAnalytics(null);
       setAnalyticsError(null);
       setIsLoadingAnalytics(false);
+      setOverview(null);
+      setOverviewError(null);
+      setIsLoadingOverview(false);
       return;
     }
 
     let cancelled = false;
     setAnalytics(null);
+    setOverview(null);
     fetchAnalytics(activeRepo.repo_id, () => cancelled);
+    void fetchOverview(activeRepo.repo_id, false, () => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [activeRepo?.repo_id, activeRepo?.indexing_status, fetchAnalytics]);
+  }, [activeRepo?.repo_id, activeRepo?.indexing_status, fetchAnalytics, fetchOverview]);
 
   const langEntries = analytics
     ? Object.entries(analytics.language_distribution)
     : activeRepo
-    ? Object.entries(activeRepo.language_counts)
-    : [];
+      ? Object.entries(activeRepo.language_counts)
+      : [];
 
   const totalLangChunks = analytics
     ? Math.max(1, analytics.summary.total_indexed_chunks)
@@ -279,14 +310,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const totalFilesValue = analytics
     ? analytics.summary.unique_files
     : activeRepo
-    ? activeRepo.files_processed
-    : 0;
+      ? activeRepo.files_processed
+      : 0;
 
   const totalChunksValue = analytics
     ? analytics.summary.total_indexed_chunks
     : activeRepo
-    ? activeRepo.indexed_chunks
-    : 0;
+      ? activeRepo.indexed_chunks
+      : 0;
 
   const totalLinesValue =
     analytics && analytics.summary.total_indexed_lines !== null
@@ -298,13 +329,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     : 'N/A';
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+    <div className="dashboard-root" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
       {/* Workspace Header */}
       <div
-        className="glass-card"
+        className="glass-card dashboard-header-card"
         style={{
-          background: 'linear-gradient(135deg, var(--accent-violet-soft), var(--accent-cyan-soft)), var(--bg-card)',
-          borderColor: 'var(--border-violet)',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
@@ -312,18 +341,51 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           gap: '20px',
         }}
       >
-        <div style={{ flex: '1 1 280px', minWidth: 0 }}>
+        <svg
+          className="dashboard-banner-accent"
+          viewBox="0 0 800 220"
+          preserveAspectRatio="xMaxYMid slice"
+          aria-hidden="true"
+        >
+          <path
+            d="M 430 190 C 520 120, 610 175, 790 65"
+            stroke="var(--neural-line)"
+            strokeWidth="1.5"
+            fill="none"
+          />
+          <path
+            d="M 490 210 C 590 140, 670 195, 810 110"
+            stroke="var(--neural-line-alt)"
+            strokeWidth="1.15"
+            strokeDasharray="5 5"
+            fill="none"
+          />
+          <g stroke="var(--neural-line)" strokeWidth="1">
+            <line x1="630" y1="68" x2="695" y2="42" />
+            <line x1="695" y1="42" x2="755" y2="85" />
+            <line x1="755" y1="85" x2="718" y2="145" />
+            <line x1="718" y1="145" x2="645" y2="128" />
+            <line x1="645" y1="128" x2="630" y2="68" />
+            <line x1="630" y1="68" x2="718" y2="145" stroke="var(--neural-line-alt)" />
+          </g>
+          <circle cx="695" cy="42" r="4" fill="var(--neural-node)" />
+          <circle cx="755" cy="85" r="4.5" fill="var(--neural-node-teal)" />
+          <circle cx="718" cy="145" r="4" fill="var(--neural-node-alt)" />
+          <circle cx="645" cy="128" r="3.5" fill="var(--neural-node)" />
+          <circle cx="630" cy="68" r="4" fill="var(--neural-node-teal)" />
+        </svg>
+
+        <div style={{ flex: '1 1 280px', minWidth: 0, position: 'relative', zIndex: 1 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '6px' }}>
             <span className="status-badge violet">Workspace Intelligence</span>
             {activeRepo && (
               <span
-                className={`status-badge ${
-                  activeRepo.indexing_status === 'completed'
+                className={`status-badge ${activeRepo.indexing_status === 'completed'
                     ? 'success'
                     : activeRepo.indexing_status === 'failed'
-                    ? 'danger'
-                    : 'warning'
-                }`}
+                      ? 'danger'
+                      : 'warning'
+                  }`}
               >
                 <span className="status-dot"></span>
                 {activeRepo.indexing_status.toUpperCase()}
@@ -340,7 +402,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+        <div className="dashboard-header-actions" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', position: 'relative', zIndex: 1 }}>
           <button type="button" onClick={() => onNavigate('analyzer')} className="btn btn-primary">
             <GitPullRequest size={16} />
             Ingest Repository
@@ -362,7 +424,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="metric-card">
           <div className="metric-header">
             <span className="metric-label">Total Files</span>
-            <FileCode size={16} color="var(--accent-cyan)" />
+            <span className="kpi-icon-chip cyan">
+              <FileCode size={15} />
+            </span>
           </div>
           <div className="metric-value">{totalFilesValue}</div>
           <div className="metric-meta">
@@ -373,7 +437,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="metric-card">
           <div className="metric-header">
             <span className="metric-label">Total Chunks</span>
-            <Layers size={16} color="var(--accent-violet)" />
+            <span className="kpi-icon-chip violet">
+              <Layers size={15} />
+            </span>
           </div>
           <div className="metric-value">{totalChunksValue}</div>
           <div className="metric-meta">
@@ -384,7 +450,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="metric-card">
           <div className="metric-header">
             <span className="metric-label">Total Lines</span>
-            <FileText size={16} color="var(--accent-cyan)" />
+            <span className="kpi-icon-chip blue">
+              <FileText size={15} />
+            </span>
           </div>
           <div className="metric-value">{totalLinesValue}</div>
           <div className="metric-meta">
@@ -399,7 +467,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="metric-card">
           <div className="metric-header">
             <span className="metric-label">Avg Chunks / File</span>
-            <Scale size={16} color="var(--accent-emerald)" />
+            <span className="kpi-icon-chip emerald">
+              <Scale size={15} />
+            </span>
           </div>
           <div className="metric-value">{avgChunksValue}</div>
           <div className="metric-meta">
@@ -429,6 +499,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div
+              className="dashboard-responsive-grid"
               style={{
                 display: 'grid',
                 gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
@@ -463,6 +534,147 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Whole-Project Inventory & Hierarchical Overview (Phase D) */}
+          <div className="glass-card">
+            <div className="section-header">
+              <div>
+                <div className="card-title">
+                  <BookOpen size={18} color="var(--accent-violet)" />
+                  Project Architecture & Hierarchical Summary
+                </div>
+                <div className="card-desc">
+                  Inventory, module hierarchy, verified tech stack, and entry points from indexed repository evidence
+                </div>
+              </div>
+              {activeRepo && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: '5px 10px', fontSize: '0.75rem' }}
+                  onClick={() => void fetchOverview(activeRepo.repo_id, true)}
+                  disabled={isLoadingOverview}
+                >
+                  <RefreshCw size={13} className={isLoadingOverview ? 'animate-spin' : ''} />
+                  Refresh Overview
+                </button>
+              )}
+            </div>
+
+            {isLoadingOverview && (
+              <div className="loading-state" style={{ justifyContent: 'flex-start', padding: '12px 0' }}>
+                <Loader2 size={16} className="animate-spin" color="var(--accent-cyan)" />
+                <span>Building hierarchical repository overview...</span>
+              </div>
+            )}
+
+            {overviewError && !isLoadingOverview && (
+              <div className="alert-banner warning">
+                <span>{overviewError}</span>
+              </div>
+            )}
+
+            {overview && !isLoadingOverview && !overviewError && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                <div
+                  className="dashboard-responsive-grid"
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+                    gap: '14px',
+                  }}
+                >
+                  <div className="sub-panel">
+                    <div className="metric-label">Project Purpose</div>
+                    <p style={{ fontSize: '0.82rem', color: 'var(--text-primary)', marginTop: '6px', lineHeight: 1.55 }}>
+                      {overview.project_purpose}
+                    </p>
+                  </div>
+                  <div className="sub-panel">
+                    <div className="metric-label">Architecture Overview</div>
+                    <p style={{ fontSize: '0.82rem', color: 'var(--text-primary)', marginTop: '6px', lineHeight: 1.55 }}>
+                      {overview.architecture_overview}
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  className="dashboard-responsive-grid"
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                    gap: '12px',
+                  }}
+                >
+                  <div className="sub-panel">
+                    <div className="metric-label">Entry Points & Manifests</div>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: '6px', fontFamily: 'var(--font-mono)' }}>
+                      {overview.inventory.entry_points.length > 0
+                        ? overview.inventory.entry_points.slice(0, 5).join(', ')
+                        : 'No standard entry point detected'}
+                    </div>
+                    {overview.inventory.dependency_manifests.length > 0 && (
+                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+                        Manifests: {overview.inventory.dependency_manifests.slice(0, 4).join(', ')}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="sub-panel">
+                    <div className="metric-label">Verified Tech Stack</div>
+                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
+                      {[...overview.frontend_technologies, ...overview.backend_technologies, ...overview.database_technologies].length > 0 ? (
+                        [...overview.frontend_technologies, ...overview.backend_technologies, ...overview.database_technologies].map((t) => (
+                          <span key={t} className="status-badge violet">
+                            {t}
+                          </span>
+                        ))
+                      ) : (
+                        <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                          Could not verify framework packages
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {overview.module_summaries.length > 0 && (
+                  <div className="sub-panel">
+                    <div className="metric-label" style={{ marginBottom: '8px' }}>
+                      Main Modules ({overview.module_summaries.length})
+                    </div>
+                    <div className="dashboard-responsive-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '10px' }}>
+                      {overview.module_summaries.slice(0, 6).map((mod) => (
+                        <div
+                          key={mod.module_path}
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: '8px',
+                            background: 'var(--bg-glass-strong)',
+                            border: '1px solid var(--border-subtle)',
+                            boxShadow: 'var(--shadow-sm)',
+                          }}
+                        >
+                          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem', fontWeight: 600, color: 'var(--accent-cyan)' }}>
+                            {mod.module_path} ({mod.file_count} files)
+                          </div>
+                          <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '4px', lineHeight: 1.45 }}>
+                            {mod.summary}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {overview.limitations.length > 0 && (
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                    Note: {overview.limitations.join(' ')}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {isLoadingAnalytics && (
@@ -713,6 +925,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
                       {/* Grouped Symbol Metric Tiles */}
                       <div
+                        className="dashboard-subtiles-grid"
                         style={{
                           display: 'grid',
                           gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
@@ -918,6 +1131,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
                             {/* 4 Analytical Sub-Tiles */}
                             <div
+                              className="dashboard-subtiles-grid"
                               style={{
                                 display: 'grid',
                                 gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
@@ -1149,6 +1363,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div
+                className="dashboard-kpi-grid"
                 style={{
                   display: 'grid',
                   gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
@@ -1156,14 +1371,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 }}
               >
                 {[
-                  { label: 'Recorded Queries', value: evalMetrics.total_queries },
-                  { label: 'Avg Citation Coverage', value: `${Math.round(evalMetrics.avg_citation_coverage * 100)}%` },
-                  { label: 'Cited Answer Rate', value: `${Math.round(evalMetrics.cited_answer_rate * 100)}%` },
-                  { label: 'Insufficient Evidence', value: `${Math.round(evalMetrics.insufficient_evidence_rate * 100)}%` },
-                  { label: 'Retrieval Latency', value: `${evalMetrics.avg_retrieval_latency_ms} ms` },
-                  { label: 'Total Latency', value: `${evalMetrics.avg_total_latency_ms} ms` },
+                  { label: 'Recorded Queries', value: evalMetrics.total_queries, accent: 'var(--chart-cyan)' },
+                  { label: 'Avg Citation Coverage', value: `${Math.round(evalMetrics.avg_citation_coverage * 100)}%`, accent: 'var(--chart-emerald)' },
+                  { label: 'Cited Answer Rate', value: `${Math.round(evalMetrics.cited_answer_rate * 100)}%`, accent: 'var(--chart-violet)' },
+                  { label: 'Insufficient Evidence', value: `${Math.round(evalMetrics.insufficient_evidence_rate * 100)}%`, accent: 'var(--chart-amber)' },
+                  { label: 'Retrieval Latency', value: `${evalMetrics.avg_retrieval_latency_ms} ms`, accent: 'var(--chart-blue)' },
+                  { label: 'Total Latency', value: `${evalMetrics.avg_total_latency_ms} ms`, accent: 'var(--chart-indigo)' },
                 ].map((m) => (
-                  <div key={m.label} className="kpi-tile">
+                  <div key={m.label} className="kpi-tile" style={{ borderLeft: `3px solid ${m.accent}` }}>
                     <div className="metric-label" style={{ fontSize: '0.68rem' }}>
                       {m.label}
                     </div>
@@ -1199,6 +1414,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div
+                className="dashboard-eval-form-grid"
                 style={{
                   display: 'grid',
                   gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
@@ -1254,7 +1470,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   />
                 </div>
 
-                <div style={{ display: 'flex', gap: '8px', alignItems: 'end' }}>
+                <div className="dashboard-eval-inline" style={{ display: 'flex', gap: '8px', alignItems: 'end' }}>
                   <div className="form-group" style={{ margin: 0, flex: 1 }}>
                     <label className="input-label" htmlFor="eval-mode-select">
                       Mode
@@ -1339,6 +1555,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </div>
 
                   <div
+                    className="dashboard-kpi-grid"
                     style={{
                       display: 'grid',
                       gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
@@ -1350,7 +1567,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         label: 'Precision@K',
                         value:
                           evalRunResult.summary.precision_at_k !== null &&
-                          evalRunResult.summary.precision_at_k !== undefined
+                            evalRunResult.summary.precision_at_k !== undefined
                             ? evalRunResult.summary.precision_at_k.toFixed(2)
                             : 'N/A',
                       },
@@ -1358,7 +1575,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         label: 'Recall@K',
                         value:
                           evalRunResult.summary.recall_at_k !== null &&
-                          evalRunResult.summary.recall_at_k !== undefined
+                            evalRunResult.summary.recall_at_k !== undefined
                             ? evalRunResult.summary.recall_at_k.toFixed(2)
                             : 'N/A',
                       },
@@ -1366,7 +1583,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         label: 'MRR',
                         value:
                           evalRunResult.summary.mrr !== null &&
-                          evalRunResult.summary.mrr !== undefined
+                            evalRunResult.summary.mrr !== undefined
                             ? evalRunResult.summary.mrr.toFixed(2)
                             : 'N/A',
                       },
@@ -1374,7 +1591,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         label: 'Symbol Hit Rate',
                         value:
                           evalRunResult.summary.symbol_hit_rate !== null &&
-                          evalRunResult.summary.symbol_hit_rate !== undefined
+                            evalRunResult.summary.symbol_hit_rate !== undefined
                             ? `${Math.round(evalRunResult.summary.symbol_hit_rate * 100)}%`
                             : 'N/A',
                       },
@@ -1383,7 +1600,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         value: `${evalRunResult.summary.avg_retrieval_latency_ms} ms`,
                       },
                     ].map((stat) => (
-                      <div key={stat.label} style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', padding: '10px 12px', borderRadius: '8px' }}>
+                      <div key={stat.label} style={{ background: 'var(--bg-glass-strong)', border: '1px solid var(--border-subtle)', boxShadow: 'var(--shadow-sm)', padding: '10px 12px', borderRadius: '8px' }}>
                         <div className="metric-label" style={{ fontSize: '0.66rem' }}>{stat.label}</div>
                         <div style={{ fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '3px', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums' }}>
                           {stat.value}
@@ -1396,8 +1613,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <div
                       key={idx}
                       style={{
-                        background: 'var(--bg-card)',
+                        background: 'var(--bg-glass-strong)',
                         border: '1px solid var(--border-subtle)',
+                        boxShadow: 'var(--shadow-sm)',
                         borderRadius: '8px',
                         padding: '10px 12px',
                         fontSize: '0.78rem',

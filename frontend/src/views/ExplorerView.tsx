@@ -36,6 +36,20 @@ interface ExplorerViewProps {
 
 const MAX_SVG_NODES = 32;
 
+function getFileTypeChip(filePath?: string | null): { label: string; tone: 'cyan' | 'blue' | 'violet' | 'emerald' | 'amber' | 'neutral' } {
+  const lower = (filePath || '').trim().toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  const ext = dot >= 0 ? lower.slice(dot + 1) : '';
+  if (ext === 'py') return { label: 'PY', tone: 'cyan' };
+  if (ext === 'ipynb') return { label: 'IPYNB', tone: 'amber' };
+  if (ext === 'ts' || ext === 'tsx') return { label: ext.toUpperCase(), tone: 'blue' };
+  if (ext === 'js' || ext === 'jsx' || ext === 'mjs') return { label: ext.toUpperCase(), tone: 'amber' };
+  if (ext === 'md' || ext === 'rst' || ext === 'txt') return { label: ext.toUpperCase(), tone: 'emerald' };
+  if (ext === 'json' || ext === 'yaml' || ext === 'yml' || ext === 'toml') return { label: ext.toUpperCase(), tone: 'violet' };
+  if (ext === 'css' || ext === 'scss' || ext === 'html') return { label: ext.toUpperCase(), tone: 'cyan' };
+  return { label: ext ? ext.toUpperCase() : 'FILE', tone: 'neutral' };
+}
+
 const REVIEW_CATEGORY_OPTIONS: { key: ReviewCategory; label: string }[] = [
   { key: 'security_vulnerabilities', label: 'Security' },
   { key: 'potential_bugs', label: 'Potential Bugs' },
@@ -379,8 +393,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         {selectedCitation ? (
           <div
             style={{
-              background: 'rgba(6, 182, 212, 0.08)',
-              border: '1px solid rgba(6, 182, 212, 0.3)',
+              background: 'var(--accent-cyan-soft)',
+              border: '1px solid var(--border-cyan)',
               borderRadius: '8px',
               padding: '16px',
               marginBottom: '20px',
@@ -433,6 +447,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             background: 'var(--bg-code)',
             border: '1px solid var(--border-default)',
             borderRadius: '8px',
+            overflow: 'hidden',
             display: 'flex',
             flexDirection: 'column',
             minHeight: '380px',
@@ -441,19 +456,24 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           <div
             style={{
               height: '42px',
+              background: 'var(--bg-code-header)',
               borderBottom: '1px solid var(--border-subtle)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
               padding: '0 16px',
               fontSize: '0.75rem',
-              color: 'var(--text-muted)',
+              color: 'var(--text-secondary)',
               fontFamily: 'var(--font-mono)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Code2 size={14} color="var(--accent-cyan)" />
-              <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+              <Code2 size={14} color="var(--accent-cyan)" style={{ flexShrink: 0 }} />
+              {selectedCitation && (() => {
+                const chip = getFileTypeChip(selectedCitation.file_path);
+                return <span className={`file-type-chip ${chip.tone}`}>{chip.label}</span>;
+              })()}
+              <span style={{ color: 'var(--text-primary)', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {selectedCitation ? selectedCitation.file_path : 'Citation Source Viewer'}
               </span>
             </div>
@@ -571,8 +591,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         ) : graphError ? (
           <div
             style={{
-              border: '1px solid rgba(244, 63, 94, 0.35)',
-              background: 'rgba(244, 63, 94, 0.08)',
+              border: '1px solid var(--border-rose)',
+              background: 'var(--accent-rose-soft)',
               borderRadius: '8px',
               padding: '14px 16px',
               display: 'flex',
@@ -616,8 +636,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             {graph.circular_dependencies.length > 0 && (
               <div
                 style={{
-                  background: 'rgba(244, 63, 94, 0.08)',
-                  border: '1px solid rgba(244, 63, 94, 0.3)',
+                  background: 'var(--accent-rose-soft)',
+                  border: '1px solid var(--border-rose)',
                   borderRadius: '8px',
                   padding: '12px 16px',
                 }}
@@ -639,8 +659,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             {/* Interactive SVG Graph Preview */}
             <div
               style={{
-                background: '#070a12',
-                border: '1px solid var(--border-subtle)',
+                background: 'var(--graph-canvas-bg)',
+                border: '1px solid var(--border-default)',
                 borderRadius: '8px',
                 padding: '12px',
               }}
@@ -653,13 +673,17 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               </div>
               <svg viewBox="0 0 640 350" style={{ width: '100%', height: '320px', display: 'block' }}>
                 <defs>
+                  <pattern id="graph-neural-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+                    <path d="M 24 0 L 0 0 0 24" fill="none" stroke="var(--graph-grid)" strokeWidth="1" />
+                  </pattern>
                   <marker id="arrow-internal" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                    <path d="M 0 0 L 10 5 L 0 10 z" fill="#06b6d4" />
+                    <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--graph-arrow-internal)" />
                   </marker>
                   <marker id="arrow-external" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-                    <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b" />
+                    <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--graph-arrow-external)" />
                   </marker>
                 </defs>
+                <rect width="640" height="350" fill="url(#graph-neural-grid)" rx="6" />
                 {svgLayout.edges.map((edge, idx) => {
                   const p1 = svgLayout.positions.get(edge.source);
                   const p2 = svgLayout.positions.get(edge.target);
@@ -673,10 +697,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                       y1={p1.y}
                       x2={p2.x}
                       y2={p2.y}
-                      stroke={isInternal ? '#06b6d4' : '#475569'}
+                      stroke={isInternal ? 'var(--graph-edge-internal)' : 'var(--graph-edge-external)'}
                       strokeWidth={isHighlighted ? 2.2 : 1}
                       strokeDasharray={isInternal ? undefined : '4 3'}
-                      strokeOpacity={isHighlighted ? 0.95 : 0.35}
+                      strokeOpacity={isHighlighted ? 0.95 : 0.45}
                       markerEnd={isInternal ? 'url(#arrow-internal)' : 'url(#arrow-external)'}
                     />
                   );
@@ -697,16 +721,31 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                         cx={pos.x}
                         cy={pos.y}
                         r={isSelected ? 12 : 8}
-                        fill={isFile ? (isSelected ? '#06b6d4' : '#0e7490') : isSelected ? '#94a3b8' : '#334155'}
-                        stroke={isSelected ? '#f8fafc' : isFile ? '#22d3ee' : '#64748b'}
+                        fill={
+                          isFile
+                            ? isSelected
+                              ? 'var(--graph-node-file-selected)'
+                              : 'var(--graph-node-file)'
+                            : isSelected
+                            ? 'var(--graph-node-ext-selected)'
+                            : 'var(--graph-node-ext)'
+                        }
+                        stroke={
+                          isSelected
+                            ? 'var(--graph-node-selected-stroke)'
+                            : isFile
+                            ? 'var(--graph-node-file-stroke)'
+                            : 'var(--graph-node-ext-stroke)'
+                        }
                         strokeWidth={isSelected ? 2.2 : 1.2}
                       />
                       <text
                         x={pos.x}
                         y={pos.y + 20}
                         textAnchor="middle"
-                        fill={isSelected ? '#f8fafc' : '#cbd5e1'}
+                        fill={isSelected ? 'var(--graph-label-selected)' : 'var(--graph-label)'}
                         fontSize="9"
+                        fontWeight={isSelected ? 700 : 500}
                         fontFamily="monospace"
                       >
                         {shortLabel}
@@ -747,14 +786,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                         key={f}
                         type="button"
                         onClick={() => setNodeFilter(f)}
+                        className={`pill-toggle-btn ${nodeFilter === f ? 'active' : ''}`}
                         style={{
                           padding: '3px 8px',
                           borderRadius: '5px',
                           fontSize: '0.7rem',
-                          border: '1px solid var(--border-subtle)',
-                          background: nodeFilter === f ? 'rgba(6, 182, 212, 0.16)' : 'var(--bg-secondary)',
-                          color: nodeFilter === f ? 'var(--accent-cyan)' : 'var(--text-secondary)',
-                          cursor: 'pointer',
                         }}
                       >
                         {f === 'all' ? 'All' : f === 'file' ? 'Files' : 'External'}
@@ -766,36 +802,29 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                 <div style={{ maxHeight: '260px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
                   {filteredNodes.map((n) => {
                     const isSel = n.id === selectedNodeId;
+                    const chip = n.node_type === 'file' ? getFileTypeChip(n.file_path || n.label) : null;
                     return (
                       <button
                         key={n.id}
                         type="button"
                         onClick={() => setSelectedNodeId(n.id)}
-                        style={{
-                          textAlign: 'left',
-                          padding: '8px 10px',
-                          borderRadius: '6px',
-                          border: isSel ? '1px solid var(--accent-cyan)' : '1px solid var(--border-subtle)',
-                          background: isSel ? 'rgba(6, 182, 212, 0.1)' : 'var(--bg-secondary)',
-                          color: 'var(--text-primary)',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          gap: '8px',
-                          fontSize: '0.75rem',
-                        }}
+                        className={`explorer-node-btn ${isSel ? 'active' : ''}`}
                       >
-                        <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>
                           {n.node_type === 'file' ? (
-                            <FileCode2 size={13} color="var(--accent-cyan)" />
+                            <FileCode2 size={13} color="var(--accent-cyan)" style={{ flexShrink: 0 }} />
                           ) : (
-                            <Package size={13} color="var(--text-muted)" />
+                            <Package size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
                           )}
-                          {n.file_path || n.label}
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {n.file_path || n.label}
+                          </span>
                         </span>
-                        <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)', flexShrink: 0 }}>
-                          in:{n.in_degree} out:{n.out_degree}
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                          {chip && <span className={`file-type-chip ${chip.tone}`}>{chip.label}</span>}
+                          <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
+                            in:{n.in_degree} out:{n.out_degree}
+                          </span>
                         </span>
                       </button>
                     );
@@ -1024,8 +1053,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             {impactError && !isLoadingImpact && (
               <div
                 style={{
-                  border: '1px solid rgba(244, 63, 94, 0.35)',
-                  background: 'rgba(244, 63, 94, 0.08)',
+                  border: '1px solid var(--border-rose)',
+                  background: 'var(--accent-rose-soft)',
                   borderRadius: '8px',
                   padding: '14px 16px',
                   display: 'flex',
@@ -1062,18 +1091,17 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   }}
                 >
                   {[
-                    { label: 'Direct Dependents', value: impactResult.summary.direct_count },
-                    { label: 'Indirect Dependents', value: impactResult.summary.indirect_count },
-                    { label: 'Max Depth', value: impactResult.summary.max_dependency_depth },
-                    { label: 'Affected Tests', value: impactResult.summary.affected_tests_count },
+                    { label: 'Direct Dependents', value: impactResult.summary.direct_count, accent: 'var(--chart-cyan)' },
+                    { label: 'Indirect Dependents', value: impactResult.summary.indirect_count, accent: 'var(--chart-blue)' },
+                    { label: 'Max Depth', value: impactResult.summary.max_dependency_depth, accent: 'var(--chart-violet)' },
+                    { label: 'Affected Tests', value: impactResult.summary.affected_tests_count, accent: 'var(--chart-emerald)' },
                   ].map((m) => (
                     <div
                       key={m.label}
+                      className="kpi-tile"
                       style={{
-                        background: 'var(--bg-tertiary)',
-                        border: '1px solid var(--border-subtle)',
-                        borderRadius: '8px',
                         padding: '10px 12px',
+                        borderTop: `3px solid ${m.accent}`,
                       }}
                     >
                       <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>
@@ -1123,7 +1151,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     <div
                       style={{
                         background: 'var(--bg-tertiary)',
-                        border: '1px solid var(--border-subtle)',
+                        border: '1px solid var(--border-cyan)',
                         borderRadius: '8px',
                         padding: '12px',
                       }}
@@ -1139,9 +1167,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                             <div
                               key={item.file_path}
                               style={{
-                                background: 'var(--bg-secondary)',
+                                background: 'var(--bg-glass-strong)',
                                 border: '1px solid var(--border-subtle)',
-                                borderRadius: '6px',
+                                boxShadow: 'var(--shadow-sm)',
+                                borderRadius: '8px',
                                 padding: '8px 10px',
                                 fontSize: '0.75rem',
                               }}
@@ -1167,7 +1196,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     <div
                       style={{
                         background: 'var(--bg-tertiary)',
-                        border: '1px solid var(--border-subtle)',
+                        border: '1px solid var(--border-violet)',
                         borderRadius: '8px',
                         padding: '12px',
                       }}
@@ -1183,9 +1212,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                             <div
                               key={item.file_path}
                               style={{
-                                background: 'var(--bg-secondary)',
+                                background: 'var(--bg-glass-strong)',
                                 border: '1px solid var(--border-subtle)',
-                                borderRadius: '6px',
+                                boxShadow: 'var(--shadow-sm)',
+                                borderRadius: '8px',
                                 padding: '8px 10px',
                                 fontSize: '0.75rem',
                               }}
@@ -1387,16 +1417,12 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     type="button"
                     disabled={isLoadingReview}
                     onClick={() => toggleReviewCategory(cat.key)}
+                    className={`pill-toggle-btn ${active ? 'active' : ''}`}
                     style={{
                       padding: '4px 10px',
                       borderRadius: '999px',
                       fontSize: '0.72rem',
-                      border: active
-                        ? '1px solid rgba(6, 182, 212, 0.5)'
-                        : '1px solid var(--border-subtle)',
-                      background: active ? 'rgba(6, 182, 212, 0.14)' : 'var(--bg-tertiary)',
-                      color: active ? 'var(--accent-cyan)' : 'var(--text-secondary)',
-                      cursor: isLoadingReview ? 'not-allowed' : 'pointer',
+                      fontWeight: active ? 600 : 500,
                     }}
                   >
                     {cat.label}
@@ -1409,8 +1435,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             {reviewError && !isLoadingReview && (
               <div
                 style={{
-                  border: '1px solid rgba(244, 63, 94, 0.35)',
-                  background: 'rgba(244, 63, 94, 0.08)',
+                  border: '1px solid var(--border-rose)',
+                  background: 'var(--accent-rose-soft)',
                   borderRadius: '8px',
                   padding: '14px 16px',
                   display: 'flex',
@@ -1444,8 +1470,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   reviewResult.review_scope === 'partial_file') && (
                     <div
                       style={{
-                        background: 'rgba(245, 158, 11, 0.08)',
-                        border: '1px solid rgba(245, 158, 11, 0.3)',
+                        background: 'var(--accent-amber-soft)',
+                        border: '1px solid var(--border-amber)',
                         borderRadius: '8px',
                         padding: '10px 14px',
                         fontSize: '0.8rem',
@@ -1530,13 +1556,23 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                     {[...reviewResult.findings]
                       .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity])
-                      .map((f) => (
+                      .map((f) => {
+                        const sevAccent =
+                          f.severity === 'critical' || f.severity === 'high'
+                            ? 'var(--accent-rose)'
+                            : f.severity === 'medium'
+                              ? 'var(--accent-amber)'
+                              : 'var(--accent-cyan)';
+                        const fileChip = getFileTypeChip(f.file_path);
+                        return (
                         <div
                           key={f.finding_id}
                           style={{
-                            background: 'var(--bg-tertiary)',
+                            background: 'var(--bg-glass-strong)',
                             border: '1px solid var(--border-subtle)',
-                            borderRadius: '8px',
+                            borderLeft: `3px solid ${sevAccent}`,
+                            boxShadow: 'var(--shadow-sm)',
+                            borderRadius: '10px',
                             padding: '14px',
                             display: 'flex',
                             flexDirection: 'column',
@@ -1566,11 +1602,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                             </div>
                           </div>
 
-                          <div style={{ fontSize: '0.75rem', fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)' }}>
-                            {f.file_path}
-                            {f.start_line != null && f.end_line != null && f.start_line > 0 && f.end_line >= f.start_line
-                              ? `:${f.start_line}-${f.end_line}`
-                              : ''}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '0.75rem', fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)' }}>
+                            <span className={`file-type-chip ${fileChip.tone}`}>{fileChip.label}</span>
+                            <span>
+                              {f.file_path}
+                              {f.start_line != null && f.end_line != null && f.start_line > 0 && f.end_line >= f.start_line
+                                ? `:${f.start_line}-${f.end_line}`
+                                : ''}
+                            </span>
                           </div>
 
                           <div style={{ fontSize: '0.8125rem', color: 'var(--text-primary)' }}>
@@ -1608,10 +1647,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                                 onSelectCitation?.(f.citation);
                                 window.scrollTo({ top: 0, behavior: 'smooth' });
                               }}
+                              className="citation-card"
                               style={{
-                                background: 'var(--bg-input)',
-                                border: '1px solid var(--border-subtle)',
-                                borderRadius: '6px',
                                 padding: '4px 10px',
                                 fontSize: '0.72rem',
                                 fontFamily: 'var(--font-mono)',
@@ -1623,7 +1660,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                             </button>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                   </div>
                 )}
 

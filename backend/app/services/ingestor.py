@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import gc
 import json
 import logging
 import os
@@ -28,7 +29,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from app.schemas import IngestionStatusResponse, IngestionSummary, ProcessedFile
 
@@ -269,6 +270,62 @@ def _extract_notebook_content(raw_json: str) -> str | None:
 # Safe path normalization
 # ---------------------------------------------------------------------------
 
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_UNSAFE_LINK_EXTENSIONS = frozenset({".lnk", ".url", ".symlink"})
+_ARCHIVE_EXTENSIONS = frozenset({".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar"})
+
+
+def sanitize_upload_folder_name(folder_name: str | None) -> str:
+    """Return a clean display slug for an uploaded local folder name."""
+    raw = (folder_name or "").strip().replace("\\", "/").strip("/")
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip(".-")
+    return safe[:80] or "local-folder"
+
+
+def validate_uploaded_relative_path(raw_path: str) -> PurePosixPath:
+    """Strictly validate an uploaded file's relative POSIX path.
+
+    Rejects empty paths, null/control bytes, leading slashes, Windows drive prefixes,
+    file:// URIs, '..' or '.' segments, empty path segments, colons, and link files.
+    """
+    if not raw_path or not raw_path.strip():
+        raise ValueError("Uploaded file path must not be empty.")
+    if "\x00" in raw_path or any(ord(ch) < 32 for ch in raw_path):
+        raise ValueError("Uploaded file path contains unsafe control or null characters.")
+
+    stripped = raw_path.strip()
+    if stripped.startswith(("/", "\\")) or _DRIVE_PREFIX_RE.match(stripped):
+        raise ValueError(f"Unsafe absolute or drive-prefixed upload path rejected: '{stripped}'.")
+    if stripped.lower().startswith("file:"):
+        raise ValueError(f"Unsafe URI upload path rejected: '{stripped}'.")
+    if stripped.endswith(("/", "\\")):
+        raise ValueError(f"Uploaded path must reference a file, not a directory: '{stripped}'.")
+
+    normalized = stripped.replace("\\", "/")
+    segments = normalized.split("/")
+    for seg in segments:
+        if seg in ("", ".", "..") or ":" in seg:
+            raise ValueError(f"Unsafe path traversal or malformed segment in upload path: '{stripped}'.")
+
+    rel_path = PurePosixPath(*segments)
+    if rel_path.suffix.lower() in _UNSAFE_LINK_EXTENSIONS:
+        raise ValueError(f"Unsafe link or shortcut file rejected: '{rel_path}'.")
+    return rel_path
+
+
+def _is_staged_upload_eligible(rel_path: PurePosixPath) -> bool:
+    """Return True if an uploaded path should be written to staging for ingestion."""
+    if any(_is_ignored_dir(part) for part in rel_path.parts[:-1]):
+        return False
+    if _is_sensitive_file(rel_path):
+        return False
+    if rel_path.name.lower() in IGNORED_FILENAMES:
+        return False
+    if rel_path.suffix.lower() in _ARCHIVE_EXTENSIONS:
+        return False
+    return _is_allowed_file(rel_path)
+
+
 def _safe_relative_path(root: Path, file_path: Path) -> PurePosixPath | None:
     """Return a POSIX-normalized relative path, or None if traversal is detected."""
     try:
@@ -280,6 +337,18 @@ def _safe_relative_path(root: Path, file_path: Path) -> PurePosixPath | None:
     if ".." in posix.parts:
         return None
     return posix
+
+
+def has_symlink_component(root: Path, dest_path: Path) -> bool:
+    """Return True if *dest_path* or any intermediate directory inside *root* is a symlink."""
+    cur = dest_path
+    while cur != root:
+        if cur.is_symlink():
+            return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -304,8 +373,189 @@ def clone_repository(url: str, target_dir: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Walk & collect files
+# Walk & collect files (streaming-capable)
 # ---------------------------------------------------------------------------
+
+class IngestionCancelledError(RuntimeError):
+    """Raised when an active ingestion job is cancelled by the user."""
+
+
+def _existing_ancestor(path: Path) -> Path:
+    """Return the nearest existing directory/path for disk space inspection."""
+    current = path
+    while not current.exists() and current.parent != current:
+        current = current.parent
+    return current
+
+
+def check_available_disk_space(
+    target_path: Path,
+    required_bytes: int = 0,
+    min_free_bytes: int | None = None,
+) -> None:
+    """Verify sufficient free disk space exists before staging or cloning."""
+    from app.config import settings
+
+    headroom = settings.min_free_disk_bytes if min_free_bytes is None else min_free_bytes
+    probe = _existing_ancestor(target_path)
+    usage = shutil.disk_usage(probe)
+    needed = max(0, int(required_bytes))
+    headroom_bytes = max(0, int(headroom))
+
+    if needed > 0 and usage.free < needed:
+        raise ValueError(
+            f"Insufficient disk space: {usage.free} bytes free, need at least {needed} bytes."
+        )
+    if headroom_bytes > 0 and (usage.free - needed) < headroom_bytes:
+        raise ValueError(
+            f"Insufficient free disk headroom: {usage.free} bytes free, need {needed} bytes plus "
+            f"{headroom_bytes} bytes safety reserve."
+        )
+
+
+def _safe_stat_and_filter_path(
+    repo_root: Path,
+    abs_path: Path,
+    max_file_size: int,
+) -> tuple[PurePosixPath, int, str] | None:
+    """Validate path safety, extension allowlist, size, binary header, and XML/CSV noise rules."""
+    if abs_path.is_symlink():
+        return None
+    rel_path = _safe_relative_path(repo_root, abs_path)
+    if rel_path is None:
+        return None
+    if _is_sensitive_file(rel_path):
+        return None
+    if rel_path.name.lower() in IGNORED_FILENAMES:
+        return None
+    if not _is_allowed_file(rel_path):
+        return None
+
+    try:
+        size = abs_path.stat().st_size
+    except OSError:
+        return None
+
+    if size == 0:
+        return None
+
+    ext = rel_path.suffix.lower()
+    raw_limit = max(max_file_size, 5_000_000) if ext == ".ipynb" else max_file_size
+    if size > raw_limit:
+        return None
+
+    if _is_binary_file(abs_path):
+        return None
+
+    if ext == ".xml":
+        from app.config import settings as _cfg
+
+        if _is_noisy_xml_file(abs_path, rel_path, size, _cfg.xml_max_file_size_bytes):
+            return None
+
+    if ext == ".csv":
+        from app.config import settings as _cfg
+
+        if size > _cfg.csv_max_file_size_bytes:
+            return None
+
+    return rel_path, size, _detect_language(rel_path)
+
+
+def _read_processed_file(
+    abs_path: Path,
+    rel_path: PurePosixPath,
+    size: int,
+    language: str,
+    max_file_size: int,
+) -> ProcessedFile | None:
+    """Read a single pre-validated source file into a ProcessedFile model."""
+    ext = rel_path.suffix.lower()
+    try:
+        content = abs_path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, PermissionError):
+        return None
+
+    if ext == ".csv":
+        from app.config import settings as _cfg
+
+        csv_lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
+        if csv_lines > _cfg.csv_max_lines:
+            return None
+
+    if ext == ".ipynb":
+        extracted = _extract_notebook_content(content)
+        if not extracted or len(extracted.encode("utf-8")) > max_file_size:
+            return None
+        content = extracted
+
+    line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
+    return ProcessedFile(
+        file_path=str(rel_path),
+        content=content,
+        language=language,
+        size_bytes=size,
+        start_line=1,
+        end_line=max(line_count, 1),
+    )
+
+
+def scan_eligible_file_paths(
+    repo_root: Path,
+    max_file_size: int = DEFAULT_MAX_FILE_SIZE,
+    progress_callback: Callable[[int, int], None] | None = None,
+    max_files: int | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[list[tuple[Path, PurePosixPath, int, str]], IngestionSummary]:
+    """Scan *repo_root* cleanly and collect lightweight eligible file descriptors without buffering contents."""
+    total_discovered = 0
+    supported = 0
+    ignored = 0
+    descriptors: list[tuple[Path, PurePosixPath, int, str]] = []
+
+    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
+        if cancel_check and cancel_check():
+            raise IngestionCancelledError("Ingestion job cancelled during repository scan.")
+
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not _is_ignored_dir(d) and not (Path(dirpath) / d).is_symlink()
+        ]
+
+        for fname in filenames:
+            total_discovered += 1
+            abs_path = Path(dirpath) / fname
+            validated = _safe_stat_and_filter_path(repo_root, abs_path, max_file_size)
+            if validated is None:
+                ignored += 1
+                continue
+
+            supported += 1
+            descriptors.append((abs_path, *validated))
+            if max_files is not None and len(descriptors) > max_files:
+                raise ValueError(
+                    f"Repository exceeds maximum allowed processed file limit ({max_files} files)."
+                )
+
+            if progress_callback and (len(descriptors) % 50 == 0):
+                progress_callback(len(descriptors), total_discovered)
+
+    if progress_callback:
+        progress_callback(len(descriptors), total_discovered)
+
+    summary = IngestionSummary(
+        repo_id="",
+        repo_url="",
+        total_files_discovered=total_discovered,
+        supported_files=supported,
+        ignored_files=ignored,
+        files_processed=len(descriptors),
+        language_counts={},
+        status="pending",
+    )
+    return descriptors, summary
+
 
 def walk_and_collect(
     repo_root: Path,
@@ -318,146 +568,36 @@ def walk_and_collect(
     Returns (processed_files, partial_summary).
     The summary's repo_id, repo_url and status are filled in by the caller.
     """
-    total_discovered = 0
-    supported = 0
-    ignored = 0
+    descriptors, scan_summary = scan_eligible_file_paths(
+        repo_root,
+        max_file_size=max_file_size,
+        progress_callback=progress_callback,
+        max_files=max_files,
+    )
     processed_files: list[ProcessedFile] = []
     language_counts: dict[str, int] = {}
+    extra_ignored = 0
 
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        # Prune ignored directories IN PLACE so os.walk skips them
-        dirnames[:] = [
-            d for d in dirnames if not _is_ignored_dir(d)
-        ]
-
-        for fname in filenames:
-            total_discovered += 1
-            abs_path = Path(dirpath) / fname
-            rel_path = _safe_relative_path(repo_root, abs_path)
-
-            if rel_path is None:
-                ignored += 1
-                continue
-
-            # Skip sensitive files
-            if _is_sensitive_file(rel_path):
-                ignored += 1
-                continue
-
-            # Skip generated dependency lockfiles
-            if rel_path.name.lower() in IGNORED_FILENAMES:
-                ignored += 1
-                continue
-
-            # Check extension allowlist
-            if not _is_allowed_file(rel_path):
-                ignored += 1
-                continue
-
-            supported += 1
-
-            # Check file size
-            try:
-                size = abs_path.stat().st_size
-            except OSError:
-                ignored += 1
-                supported -= 1
-                continue
-
-            ext = rel_path.suffix.lower()
-
-            if size == 0:
-                ignored += 1
-                supported -= 1
-                continue
-
-            # For .ipynb, allow larger raw files (outputs/images) up to 5MB and check extracted size after stripping outputs
-            raw_limit = max(max_file_size, 5_000_000) if ext == ".ipynb" else max_file_size
-            if size > raw_limit:
-                ignored += 1
-                supported -= 1
-                continue
-
-            # Check for binary content
-            if _is_binary_file(abs_path):
-                ignored += 1
-                supported -= 1
-                continue
-
-            # Filter noisy XML (Haar cascades / large numeric XML) while keeping small XML configs
-            if ext == ".xml":
-                from app.config import settings as _cfg
-                if _is_noisy_xml_file(abs_path, rel_path, size, _cfg.xml_max_file_size_bytes):
-                    ignored += 1
-                    supported -= 1
-                    continue
-
-            # Filter large raw CSV datasets while keeping small structured CSV files
-            if ext == ".csv":
-                from app.config import settings as _cfg
-                if size > _cfg.csv_max_file_size_bytes:
-                    ignored += 1
-                    supported -= 1
-                    continue
-
-            # Read content
-            try:
-                content = abs_path.read_text(encoding="utf-8", errors="replace")
-            except (OSError, PermissionError):
-                ignored += 1
-                supported -= 1
-                continue
-
-            if ext == ".csv":
-                from app.config import settings as _cfg
-                csv_lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
-                if csv_lines > _cfg.csv_max_lines:
-                    ignored += 1
-                    supported -= 1
-                    continue
-
-            if ext == ".ipynb":
-                extracted = _extract_notebook_content(content)
-                if not extracted or len(extracted.encode("utf-8")) > max_file_size:
-                    ignored += 1
-                    supported -= 1
-                    continue
-                content = extracted
-
-            language = _detect_language(rel_path)
-            line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
-
-            processed_files.append(
-                ProcessedFile(
-                    file_path=str(rel_path),
-                    content=content,
-                    language=language,
-                    size_bytes=size,
-                    start_line=1,
-                    end_line=max(line_count, 1),
-                )
-            )
-            if max_files is not None and len(processed_files) > max_files:
-                raise ValueError(
-                    f"Repository exceeds maximum allowed processed file limit ({max_files} files)."
-                )
-            language_counts[language] = language_counts.get(language, 0) + 1
-
-            if progress_callback and (len(processed_files) % 20 == 0):
-                progress_callback(len(processed_files), total_discovered)
+    for abs_path, rel_path, size, language in descriptors:
+        pf = _read_processed_file(abs_path, rel_path, size, language, max_file_size)
+        if pf is None:
+            extra_ignored += 1
+            continue
+        processed_files.append(pf)
+        language_counts[language] = language_counts.get(language, 0) + 1
 
     if progress_callback:
-        progress_callback(len(processed_files), total_discovered)
+        progress_callback(len(processed_files), scan_summary.total_files_discovered)
 
     summary = IngestionSummary(
-        repo_id="",        # filled by caller
-        repo_url="",       # filled by caller
-        total_files_discovered=total_discovered,
-        supported_files=supported,
-        ignored_files=ignored,
+        repo_id="",
+        repo_url="",
+        total_files_discovered=scan_summary.total_files_discovered,
+        supported_files=max(0, scan_summary.supported_files - extra_ignored),
+        ignored_files=scan_summary.ignored_files + extra_ignored,
         files_processed=len(processed_files),
         language_counts=language_counts,
-        status="pending",  # filled by caller
+        status="pending",
     )
     return processed_files, summary
 
@@ -477,7 +617,39 @@ _ingestion_store: OrderedDict[str, tuple[IngestionSummary, list[ProcessedFile]]]
 _jobs_lock = threading.Lock()
 _ingestion_jobs: OrderedDict[str, IngestionStatusResponse] = OrderedDict()
 _active_urls: dict[str, str] = {}
+_cancelled_jobs: set[str] = set()
 _ingest_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ingest_worker")
+
+
+def is_ingestion_cancelled(repo_id: str) -> bool:
+    """Return True if cancellation has been requested for *repo_id*."""
+    with _jobs_lock:
+        return repo_id in _cancelled_jobs
+
+
+def cancel_ingestion(repo_id: str) -> bool:
+    """Request cancellation of a queued or running ingestion job."""
+    clean_id = (repo_id or "").strip()
+    if not clean_id:
+        return False
+    with _jobs_lock:
+        job = _ingestion_jobs.get(clean_id)
+        if job is None or job.status not in ("queued", "running"):
+            return False
+        _cancelled_jobs.add(clean_id)
+        if job.status == "queued":
+            _ingestion_jobs[clean_id] = job.model_copy(
+                update={
+                    "current_stage": "failed",
+                    "status": "failed",
+                    "error_message": "Ingestion job cancelled by user.",
+                    "completed_at": _utc_now_iso(),
+                }
+            )
+            url_keys = [u for u, rid in _active_urls.items() if rid == clean_id]
+            for u in url_keys:
+                _active_urls.pop(u, None)
+        return True
 
 
 def _record_ingestion(
@@ -600,9 +772,256 @@ def _directory_size_bytes(root: Path) -> int:
     return total
 
 
+def _process_and_index_directory(
+    *,
+    repo_dir: Path,
+    repo_id: str,
+    repo_url: str,
+    max_file_size: int | None = None,
+    auto_index: bool = False,
+    embedding_service: Any | None = None,
+    vector_store: Any | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    max_repo_disk_bytes: int | None = None,
+    max_files: int | None = None,
+    max_chunks: int | None = None,
+    pre_ignored_count: int = 0,
+) -> IngestionSummary:
+    """Walk an already-acquired directory, enforce limits, and incrementally chunk, embed, and index."""
+    from app.config import settings
+
+    effective_file_limit = settings.max_file_size_bytes if max_file_size is None else max_file_size
+    disk_limit = settings.max_repo_disk_bytes if max_repo_disk_bytes is None else max_repo_disk_bytes
+    files_limit = settings.max_files_per_repo if max_files is None else max_files
+    chunks_limit = settings.max_chunks_per_repo if max_chunks is None else max_chunks
+
+    def _emit(payload: dict[str, Any]) -> None:
+        if progress_callback:
+            progress_callback(payload)
+
+    def _check_not_cancelled() -> None:
+        if is_ingestion_cancelled(repo_id):
+            raise IngestionCancelledError("Ingestion job cancelled by user.")
+
+    _check_not_cancelled()
+
+    if disk_limit > 0:
+        dir_bytes = _directory_size_bytes(repo_dir)
+        if dir_bytes > disk_limit:
+            raise ValueError(
+                f"Repository size ({dir_bytes} bytes) exceeds maximum allowed limit ({disk_limit} bytes)."
+            )
+
+    _emit({"current_stage": "scanning", "status": "running", "progress_percentage": 12.0})
+
+    def _scan_progress(proc_count: int, disc_count: int) -> None:
+        pct = 12.0 + (8.0 * (proc_count / max(1, disc_count + pre_ignored_count)))
+        _emit({
+            "current_stage": "scanning",
+            "processed_files": proc_count,
+            "total_files": disc_count + pre_ignored_count,
+            "progress_percentage": min(20.0, pct),
+        })
+
+    if not auto_index:
+        processed_files, walked_summary = walk_and_collect(
+            repo_dir,
+            effective_file_limit,
+            progress_callback=_scan_progress,
+            max_files=files_limit if files_limit > 0 else None,
+        )
+        summary = IngestionSummary(
+            repo_id=repo_id,
+            repo_url=repo_url,
+            total_files_discovered=walked_summary.total_files_discovered + pre_ignored_count,
+            supported_files=walked_summary.supported_files,
+            ignored_files=walked_summary.ignored_files + pre_ignored_count,
+            files_processed=walked_summary.files_processed,
+            language_counts=walked_summary.language_counts,
+            status="completed",
+            ingestion_status="completed",
+            indexing_status="skipped",
+            total_chunks=0,
+            indexed_chunks=0,
+            indexing_error=None,
+            error=None,
+        )
+        _record_ingestion(repo_id, summary, processed_files, retain_files=True)
+        return summary
+
+    # Streaming / incremental mode for auto_index=True so large repos never buffer all source files in RAM
+    from app.services.chunker import chunk_processed_files
+    from app.services import pipeline as pipeline_mod
+    from app.services.pipeline import index_repository_files
+
+    descriptors, scan_summary = scan_eligible_file_paths(
+        repo_dir,
+        max_file_size=effective_file_limit,
+        progress_callback=_scan_progress,
+        max_files=files_limit if files_limit > 0 else None,
+        cancel_check=lambda: is_ingestion_cancelled(repo_id),
+    )
+
+    vstore = vector_store or pipeline_mod.get_vector_store(collection_name=settings.active_collection_name)
+    file_batch_size = max(1, int(settings.ingest_file_batch_size))
+    total_descriptors = len(descriptors)
+    total_discovered = scan_summary.total_files_discovered + pre_ignored_count
+    language_counts: dict[str, int] = {}
+    files_processed_count = 0
+    extra_ignored_count = 0
+    total_chunks_count = 0
+    indexed_chunks_count = 0
+
+    summary = IngestionSummary(
+        repo_id=repo_id,
+        repo_url=repo_url,
+        total_files_discovered=total_discovered,
+        supported_files=scan_summary.supported_files,
+        ignored_files=scan_summary.ignored_files + pre_ignored_count,
+        files_processed=0,
+        language_counts={},
+        status="completed",
+        ingestion_status="completed",
+        indexing_status="completed" if total_descriptors == 0 else "pending",
+        total_chunks=0,
+        indexed_chunks=0,
+        indexing_error=None,
+        error=None,
+    )
+
+    if total_descriptors == 0:
+        _record_ingestion(repo_id, summary, [], retain_files=False)
+        return summary
+
+    _emit({
+        "current_stage": "parsing",
+        "processed_files": 0,
+        "total_files": total_descriptors,
+        "progress_percentage": 22.0,
+    })
+
+    def _rollback_repo_vectors() -> None:
+        try:
+            vstore.delete_repo(repo_id)
+        except Exception as rollback_err:
+            logger.warning("Rollback failed for repo '%s': %s", repo_id, rollback_err)
+
+    indexing_failed_msg: str | None = None
+
+    for start_idx in range(0, total_descriptors, file_batch_size):
+        try:
+            _check_not_cancelled()
+        except IngestionCancelledError:
+            _rollback_repo_vectors()
+            raise
+
+        batch_descs = descriptors[start_idx : start_idx + file_batch_size]
+        batch_files: list[ProcessedFile] = []
+        for abs_path, rel_path, size, language in batch_descs:
+            pf = _read_processed_file(abs_path, rel_path, size, language, effective_file_limit)
+            if pf is None:
+                extra_ignored_count += 1
+                continue
+            batch_files.append(pf)
+            files_processed_count += 1
+            language_counts[language] = language_counts.get(language, 0) + 1
+
+        if not batch_files:
+            continue
+
+        batch_chunks = chunk_processed_files(batch_files, repo_id=repo_id)
+        batch_files.clear()
+        batch_files = []
+
+        if chunks_limit > 0 and (total_chunks_count + len(batch_chunks)) > chunks_limit:
+            total_over = total_chunks_count + len(batch_chunks)
+            batch_chunks.clear()
+            _rollback_repo_vectors()
+            raise ValueError(
+                f"Repository generated {total_over} chunks, exceeding maximum allowed limit ({chunks_limit})."
+            )
+
+        total_chunks_count += len(batch_chunks)
+        batch_end_file = min(total_descriptors, start_idx + len(batch_descs))
+        base_pct = 22.0 + (75.0 * (start_idx / max(1, total_descriptors)))
+        next_pct = 22.0 + (75.0 * (batch_end_file / max(1, total_descriptors)))
+
+        _emit({
+            "current_stage": "parsing",
+            "processed_files": files_processed_count,
+            "total_files": total_descriptors,
+            "total_chunks": total_chunks_count,
+            "progress_percentage": min(97.0, base_pct),
+        })
+
+        if batch_chunks:
+            def _batch_progress(stage: str, proc_c: int, tot_c: int, idx_c: int) -> None:
+                frac = (proc_c if stage == "embedding" else idx_c) / max(1, tot_c)
+                pct = base_pct + (next_pct - base_pct) * frac
+                _emit({
+                    "current_stage": stage,
+                    "processed_files": files_processed_count,
+                    "total_files": total_descriptors,
+                    "processed_chunks": total_chunks_count - len(batch_chunks) + proc_c,
+                    "total_chunks": total_chunks_count,
+                    "indexed_chunks": indexed_chunks_count + idx_c,
+                    "progress_percentage": min(98.5, pct),
+                })
+
+            try:
+                num_in_store, _ = index_repository_files(
+                    repo_id=repo_id,
+                    processed_files=[],
+                    embedding_service=embedding_service,
+                    vector_store=vstore,
+                    precomputed_chunks=batch_chunks,
+                    progress_callback=_batch_progress,
+                )
+                indexed_chunks_count = max(indexed_chunks_count, int(num_in_store))
+            except Exception as exc:
+                indexing_failed_msg = str(exc)
+                logger.error(
+                    "Automatic indexing failed for repo '%s' (%s): %s",
+                    repo_url,
+                    repo_id,
+                    indexing_failed_msg,
+                )
+                _rollback_repo_vectors()
+                batch_chunks.clear()
+                break
+            finally:
+                batch_chunks.clear()
+
+        if total_descriptors >= file_batch_size:
+            gc.collect()
+
+    try:
+        _check_not_cancelled()
+    except IngestionCancelledError:
+        _rollback_repo_vectors()
+        raise
+
+    summary.supported_files = max(0, scan_summary.supported_files - extra_ignored_count)
+    summary.ignored_files = scan_summary.ignored_files + pre_ignored_count + extra_ignored_count
+    summary.files_processed = files_processed_count
+    summary.language_counts = language_counts
+    summary.total_chunks = total_chunks_count
+
+    if indexing_failed_msg is not None:
+        summary.indexing_status = "failed"
+        summary.indexing_error = f"Indexing failed: {indexing_failed_msg}"
+        summary.indexed_chunks = 0
+    else:
+        summary.indexed_chunks = indexed_chunks_count if total_chunks_count > 0 else 0
+        summary.indexing_status = "completed"
+
+    _record_ingestion(repo_id, summary, [], retain_files=False)
+    return summary
+
+
 def ingest_repository(
     repo_url: str,
-    max_file_size: int = DEFAULT_MAX_FILE_SIZE,
+    max_file_size: int | None = None,
     auto_index: bool = False,
     embedding_service: Any | None = None,
     vector_store: Any | None = None,
@@ -612,160 +1031,36 @@ def ingest_repository(
     max_files: int | None = None,
     max_chunks: int | None = None,
 ) -> IngestionSummary:
-    """Full ingestion pipeline: validate URL → clone → walk → collect → chunk → embed → index.
-
-    Returns an IngestionSummary. Processed files are stored in memory
-    for the chunking and embedding pipeline to consume.
-    If auto_index is True, automatically chunks code and indexes into ChromaDB.
-    """
+    """Full ingestion pipeline: validate URL -> clone -> stream scan -> chunk -> embed -> index."""
     from app.config import settings
 
-    disk_limit = settings.max_repo_disk_bytes if max_repo_disk_bytes is None else max_repo_disk_bytes
-    files_limit = settings.max_files_per_repo if max_files is None else max_files
-    chunks_limit = settings.max_chunks_per_repo if max_chunks is None else max_chunks
-
-    # 1. Validate
     clean_url = validate_github_url(repo_url)
-
-    # 2. Generate or reuse repo ID
     repo_id = repo_id or uuid.uuid4().hex[:12]
 
-    # 3. Clone into a temporary directory
     tmp_dir = tempfile.mkdtemp(prefix="codebase_rag_")
     clone_dir = Path(tmp_dir) / "repo"
 
-    def _emit(payload: dict[str, Any]) -> None:
-        if progress_callback:
-            progress_callback(payload)
-
     try:
-        _emit({"current_stage": "cloning", "status": "running", "progress_percentage": 5.0})
+        expected_headroom = settings.max_repo_disk_bytes if max_repo_disk_bytes is None else max_repo_disk_bytes
+        check_available_disk_space(Path(tmp_dir), required_bytes=min(max(0, expected_headroom), 104_857_600))
+        if is_ingestion_cancelled(repo_id):
+            raise IngestionCancelledError("Ingestion job cancelled by user.")
+        if progress_callback:
+            progress_callback({"current_stage": "cloning", "status": "running", "progress_percentage": 5.0})
         clone_repository(clean_url, clone_dir)
-        if disk_limit > 0:
-            cloned_bytes = _directory_size_bytes(clone_dir)
-            if cloned_bytes > disk_limit:
-                raise ValueError(
-                    f"Cloned repository size ({cloned_bytes} bytes) exceeds maximum allowed limit ({disk_limit} bytes)."
-                )
-        _emit({"current_stage": "scanning", "status": "running", "progress_percentage": 12.0})
-
-        # 4. Walk and collect
-        def _scan_progress(proc_count: int, disc_count: int) -> None:
-            pct = 12.0 + (8.0 * (proc_count / max(1, disc_count)))
-            _emit({
-                "current_stage": "scanning",
-                "processed_files": proc_count,
-                "total_files": disc_count,
-                "progress_percentage": min(20.0, pct),
-            })
-
-        processed_files, summary = walk_and_collect(
-            clone_dir,
-            max_file_size,
-            progress_callback=_scan_progress,
-            max_files=files_limit if files_limit > 0 else None,
-        )
-
-        # 5. Fill in summary fields
-        summary = IngestionSummary(
+        return _process_and_index_directory(
+            repo_dir=clone_dir,
             repo_id=repo_id,
             repo_url=clean_url,
-            total_files_discovered=summary.total_files_discovered,
-            supported_files=summary.supported_files,
-            ignored_files=summary.ignored_files,
-            files_processed=summary.files_processed,
-            language_counts=summary.language_counts,
-            status="completed",
-            ingestion_status="completed",
-            indexing_status="skipped",
-            total_chunks=0,
-            indexed_chunks=0,
-            indexing_error=None,
-            error=None,
+            max_file_size=max_file_size,
+            auto_index=auto_index,
+            embedding_service=embedding_service,
+            vector_store=vector_store,
+            progress_callback=progress_callback,
+            max_repo_disk_bytes=max_repo_disk_bytes,
+            max_files=max_files,
+            max_chunks=max_chunks,
         )
-
-        # 6. Store lightweight summary before indexing; retain raw files only if auto_index=False
-        _record_ingestion(repo_id, summary, processed_files, retain_files=not auto_index)
-
-        # 7. Automatic indexing if requested
-        if auto_index:
-            from app.services.chunker import chunk_processed_files
-            from app.services.pipeline import index_repository_files
-            from app.services.vector_store import get_vector_store
-
-            _emit({
-                "current_stage": "parsing",
-                "processed_files": summary.files_processed,
-                "total_files": summary.total_files_discovered,
-                "progress_percentage": 22.0,
-            })
-
-            chunks = chunk_processed_files(processed_files, repo_id=repo_id)
-            if chunks_limit > 0 and len(chunks) > chunks_limit:
-                processed_files.clear()
-                raise ValueError(
-                    f"Repository generated {len(chunks)} chunks, exceeding maximum allowed limit ({chunks_limit})."
-                )
-            summary.total_chunks = len(chunks)
-            # Release raw file strings from RAM immediately once chunks exist
-            processed_files.clear()
-            processed_files = []
-            _emit({
-                "current_stage": "parsing",
-                "total_chunks": len(chunks),
-                "progress_percentage": 25.0,
-            })
-
-            if not chunks:
-                summary.indexing_status = "completed"
-                summary.indexed_chunks = 0
-            else:
-                def _index_progress(stage: str, proc_c: int, tot_c: int, idx_c: int) -> None:
-                    # Map embedding/indexing work into 25% -> 99%
-                    if stage == "embedding":
-                        pct = 25.0 + 70.0 * (proc_c / max(1, tot_c))
-                    else:
-                        pct = 25.0 + 74.0 * (idx_c / max(1, tot_c))
-                    _emit({
-                        "current_stage": stage,
-                        "processed_chunks": proc_c,
-                        "total_chunks": tot_c,
-                        "indexed_chunks": idx_c,
-                        "progress_percentage": min(99.0, pct),
-                    })
-
-                try:
-                    num_indexed, _ = index_repository_files(
-                        repo_id=repo_id,
-                        processed_files=[],
-                        embedding_service=embedding_service,
-                        vector_store=vector_store,
-                        precomputed_chunks=chunks,
-                        progress_callback=_index_progress,
-                    )
-                    summary.indexed_chunks = num_indexed
-                    summary.indexing_status = "completed"
-                except Exception as exc:
-                    err_msg = str(exc)
-                    logger.error(
-                        "Automatic indexing failed for repo '%s' (%s): %s",
-                        clean_url,
-                        repo_id,
-                        err_msg,
-                    )
-                    summary.indexing_status = "failed"
-                    summary.indexing_error = f"Indexing failed: {err_msg}"
-                    summary.indexed_chunks = 0
-                    # Roll back partial chunks if any were upserted
-                    try:
-                        from app.config import settings
-                        vstore = vector_store or get_vector_store(collection_name=settings.active_collection_name)
-                        vstore.delete_repo(repo_id)
-                    except Exception as rollback_err:
-                        logger.warning("Rollback failed for repo '%s': %s", repo_id, rollback_err)
-
-        return summary
-
     except Exception as exc:
         clean_url_val = clean_url if "clean_url" in locals() else repo_url
         repo_id_val = repo_id if "repo_id" in locals() else ""
@@ -779,56 +1074,82 @@ def ingest_repository(
             indexing_error=None,
         )
     finally:
-        # Clean up cloned repo
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _execute_background_ingestion(repo_id: str, clean_url: str, auto_index: bool) -> None:
-    """Worker entrypoint executed by the bounded ThreadPoolExecutor."""
-    try:
-        summary = ingest_repository(
-            repo_url=clean_url,
-            auto_index=auto_index,
-            repo_id=repo_id,
-            progress_callback=lambda data: _update_job(repo_id, **data),
+def _finalize_background_job(repo_id: str, summary: IngestionSummary) -> None:
+    """Update background job state from final IngestionSummary."""
+    if summary.status == "failed" or summary.ingestion_status == "failed":
+        _update_job(
+            repo_id,
+            current_stage="failed",
+            status="failed",
+            error_message=summary.error or "Repository ingestion failed.",
+            completed_at=_utc_now_iso(),
+        )
+    elif summary.indexing_status == "failed":
+        _update_job(
+            repo_id,
+            current_stage="failed",
+            status="failed",
+            processed_files=summary.files_processed,
+            total_files=summary.total_files_discovered,
+            total_chunks=summary.total_chunks,
+            indexed_chunks=0,
+            error_message=summary.indexing_error or "Vector indexing failed.",
+            completed_at=_utc_now_iso(),
+        )
+    else:
+        _update_job(
+            repo_id,
+            current_stage="completed",
+            status="completed",
+            progress_percentage=100.0,
+            processed_files=summary.files_processed,
+            total_files=summary.total_files_discovered,
+            processed_chunks=summary.total_chunks,
+            total_chunks=summary.total_chunks,
+            indexed_chunks=summary.indexed_chunks,
+            completed_at=_utc_now_iso(),
+            summary=summary,
         )
 
-        if summary.status == "failed" or summary.ingestion_status == "failed":
+
+def _next_unique_repo_id_locked() -> str:
+    """Generate a unique 12-character repository ID while holding _jobs_lock."""
+    for _ in range(16):
+        candidate = uuid.uuid4().hex[:12]
+        if candidate not in _ingestion_jobs and candidate not in _ingestion_store:
+            return candidate
+    raise RuntimeError("Failed to generate a unique repository identifier.")
+
+
+def _publish_terminal_job_outcome(
+    repo_id: str,
+    summary: IngestionSummary | None,
+    unhandled_error: str | None = None,
+    *,
+    clean_url: str | None = None,
+) -> None:
+    """Release tracking state and publish final job outcome after staging cleanup finishes."""
+    with _jobs_lock:
+        _cancelled_jobs.discard(repo_id)
+        if clean_url is not None and _active_urls.get(clean_url) == repo_id:
+            _active_urls.pop(clean_url, None)
+
+    try:
+        if summary is not None:
+            _finalize_background_job(repo_id, summary)
+        elif unhandled_error is not None:
             _update_job(
                 repo_id,
                 current_stage="failed",
                 status="failed",
-                error_message=summary.error or "Repository ingestion failed.",
+                error_message=unhandled_error,
                 completed_at=_utc_now_iso(),
-            )
-        elif summary.indexing_status == "failed":
-            _update_job(
-                repo_id,
-                current_stage="failed",
-                status="failed",
-                processed_files=summary.files_processed,
-                total_files=summary.total_files_discovered,
-                total_chunks=summary.total_chunks,
-                indexed_chunks=0,
-                error_message=summary.indexing_error or "Vector indexing failed.",
-                completed_at=_utc_now_iso(),
-            )
-        else:
-            _update_job(
-                repo_id,
-                current_stage="completed",
-                status="completed",
-                progress_percentage=100.0,
-                processed_files=summary.files_processed,
-                total_files=summary.total_files_discovered,
-                processed_chunks=summary.total_chunks,
-                total_chunks=summary.total_chunks,
-                indexed_chunks=summary.indexed_chunks,
-                completed_at=_utc_now_iso(),
-                summary=summary,
             )
     except Exception as exc:
-        logger.exception("Unhandled error in background ingestion job '%s': %s", repo_id, exc)
+        logger.exception("Failed finalizing background job '%s': %s", repo_id, exc)
         _update_job(
             repo_id,
             current_stage="failed",
@@ -836,10 +1157,250 @@ def _execute_background_ingestion(repo_id: str, clean_url: str, auto_index: bool
             error_message=str(exc),
             completed_at=_utc_now_iso(),
         )
+
+
+def _execute_background_ingestion(repo_id: str, clean_url: str, auto_index: bool) -> None:
+    """Worker entrypoint for background GitHub repository ingestion."""
+    summary: IngestionSummary | None = None
+    unhandled_error: str | None = None
+    try:
+        summary = ingest_repository(
+            repo_url=clean_url,
+            auto_index=auto_index,
+            repo_id=repo_id,
+            progress_callback=lambda data: _update_job(repo_id, **data),
+        )
+    except Exception as exc:
+        logger.exception("Unhandled error in background ingestion job '%s': %s", repo_id, exc)
+        unhandled_error = str(exc)
+
+    _publish_terminal_job_outcome(repo_id, summary, unhandled_error, clean_url=clean_url)
+
+
+def stage_uploaded_directory(
+    upload_items: Sequence[tuple[str, Any]],
+    *,
+    max_repo_disk_bytes: int | None = None,
+    max_files: int | None = None,
+) -> tuple[Path, Path, int]:
+    """Validate and stage uploaded multipart files into an isolated temporary folder.
+
+    *upload_items* is a sequence of (raw_relative_path, file_obj_or_bytes).
+    Returns (tmp_dir, repo_dir, pre_ignored_count).
+    Always cleans up *tmp_dir* on validation/limit failure.
+    """
+    from app.config import settings
+
+    if not upload_items:
+        raise ValueError("No files were uploaded. Please select a project folder.")
+
+    disk_limit = settings.max_repo_disk_bytes if max_repo_disk_bytes is None else max_repo_disk_bytes
+    files_limit = settings.max_files_per_repo if max_files is None else max_files
+
+    if files_limit > 0 and len(upload_items) > max(files_limit * 4, files_limit + 50):
+        raise ValueError(
+            f"Too many uploaded files ({len(upload_items)}). Maximum allowed repository files is {files_limit}."
+        )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="codebase_rag_upload_"))
+    repo_dir = tmp_dir / "repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        check_available_disk_space(tmp_dir, required_bytes=0)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    seen_paths: set[str] = set()
+    staged_count = 0
+    ignored_count = 0
+    total_bytes = 0
+
+    try:
+        for raw_path, file_source in upload_items:
+            rel_path = validate_uploaded_relative_path(raw_path)
+            rel_str = rel_path.as_posix()
+            if rel_str in seen_paths:
+                raise ValueError(f"Duplicate relative file path in upload: '{rel_str}'.")
+            seen_paths.add(rel_str)
+
+            if not _is_staged_upload_eligible(rel_path):
+                ignored_count += 1
+                continue
+
+            staged_count += 1
+            if files_limit > 0 and staged_count > files_limit:
+                raise ValueError(
+                    f"Repository exceeds maximum allowed processed file limit ({files_limit} files)."
+                )
+
+            dest_path = repo_dir / rel_path
+            if _safe_relative_path(repo_dir, dest_path) is None:
+                raise ValueError(f"Unsafe staged path escapes upload root: '{rel_str}'.")
+
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            if has_symlink_component(repo_dir, dest_path):
+                raise ValueError(f"Unsafe symlink path rejected during upload: '{rel_str}'.")
+
+            with dest_path.open("wb") as out_fh:
+                if isinstance(file_source, (bytes, bytearray)):
+                    chunk_bytes = bytes(file_source)
+                    total_bytes += len(chunk_bytes)
+                    if disk_limit > 0 and total_bytes > disk_limit:
+                        raise ValueError(
+                            f"Uploaded folder size ({total_bytes} bytes) exceeds maximum allowed limit ({disk_limit} bytes)."
+                        )
+                    out_fh.write(chunk_bytes)
+                else:
+                    file_obj = getattr(file_source, "file", file_source)
+                    try:
+                        file_obj.seek(0)
+                    except Exception:
+                        pass
+                    while True:
+                        buf = file_obj.read(65536)
+                        if not buf:
+                            break
+                        total_bytes += len(buf)
+                        if disk_limit > 0 and total_bytes > disk_limit:
+                            raise ValueError(
+                                f"Uploaded folder size ({total_bytes} bytes) exceeds maximum allowed limit ({disk_limit} bytes)."
+                            )
+                        out_fh.write(buf)
+
+        if staged_count == 0:
+            raise ValueError("No supported source code files were found in the uploaded folder.")
+
+        return tmp_dir, repo_dir, ignored_count
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def _execute_background_upload_ingestion(
+    *,
+    repo_id: str,
+    repo_url: str,
+    tmp_dir: Path,
+    repo_dir: Path,
+    pre_ignored_count: int,
+    auto_index: bool,
+    embedding_service: Any | None = None,
+    vector_store: Any | None = None,
+    max_file_size: int | None = None,
+    max_repo_disk_bytes: int | None = None,
+    max_files: int | None = None,
+    max_chunks: int | None = None,
+) -> None:
+    """Worker entrypoint for background uploaded local folder ingestion."""
+    summary: IngestionSummary | None = None
+    unhandled_error: str | None = None
+    try:
+        try:
+            summary = _process_and_index_directory(
+                repo_dir=repo_dir,
+                repo_id=repo_id,
+                repo_url=repo_url,
+                max_file_size=max_file_size,
+                auto_index=auto_index,
+                embedding_service=embedding_service,
+                vector_store=vector_store,
+                progress_callback=lambda data: _update_job(repo_id, **data),
+                max_repo_disk_bytes=max_repo_disk_bytes,
+                max_files=max_files,
+                max_chunks=max_chunks,
+                pre_ignored_count=pre_ignored_count,
+            )
+        except Exception as exc:
+            summary = IngestionSummary(
+                repo_id=repo_id,
+                repo_url=repo_url,
+                status="failed",
+                ingestion_status="failed",
+                indexing_status="failed",
+                error=str(exc),
+                indexing_error=None,
+            )
+    except Exception as exc:
+        logger.exception("Unhandled error in background upload job '%s': %s", repo_id, exc)
+        unhandled_error = str(exc)
     finally:
+        # Ensure staged temporary files are removed before terminal status is visible to pollers.
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    _publish_terminal_job_outcome(repo_id, summary, unhandled_error)
+
+
+def schedule_local_upload_ingestion(
+    *,
+    tmp_dir: Path,
+    repo_dir: Path,
+    folder_name: str | None = None,
+    pre_ignored_count: int = 0,
+    auto_index: bool = True,
+    embedding_service: Any | None = None,
+    vector_store: Any | None = None,
+    max_file_size: int | None = None,
+    max_repo_disk_bytes: int | None = None,
+    max_files: int | None = None,
+    max_chunks: int | None = None,
+) -> IngestionSummary:
+    """Register and schedule a staged local folder upload on the background executor."""
+    from app.config import settings
+
+    safe_folder = sanitize_upload_folder_name(folder_name)
+    repo_url = f"local://{safe_folder}"
+
+    with _jobs_lock:
+        active_count = sum(
+            1 for job in _ingestion_jobs.values() if job.status in ("queued", "running")
+        )
+        if settings.max_queued_ingestion_jobs > 0 and active_count >= settings.max_queued_ingestion_jobs:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise IngestionCapacityError(
+                f"Ingestion queue is currently full ({active_count} active jobs). Please try again shortly."
+            )
+
+        repo_id = _next_unique_repo_id_locked()
+        _prune_terminal_jobs_locked()
+        _ingestion_jobs[repo_id] = IngestionStatusResponse(
+            repo_id=repo_id,
+            repo_url=repo_url,
+            current_stage="queued",
+            status="queued",
+            progress_percentage=0.0,
+            started_at=_utc_now_iso(),
+        )
+
+    try:
+        _ingest_executor.submit(
+            _execute_background_upload_ingestion,
+            repo_id=repo_id,
+            repo_url=repo_url,
+            tmp_dir=tmp_dir,
+            repo_dir=repo_dir,
+            pre_ignored_count=pre_ignored_count,
+            auto_index=auto_index,
+            embedding_service=embedding_service,
+            vector_store=vector_store,
+            max_file_size=max_file_size,
+            max_repo_disk_bytes=max_repo_disk_bytes,
+            max_files=max_files,
+            max_chunks=max_chunks,
+        )
+    except Exception as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         with _jobs_lock:
-            if _active_urls.get(clean_url) == repo_id:
-                _active_urls.pop(clean_url, None)
+            _ingestion_jobs.pop(repo_id, None)
+        raise RuntimeError(f"Failed to schedule background folder ingestion: {exc}") from exc
+
+    return IngestionSummary(
+        repo_id=repo_id,
+        repo_url=repo_url,
+        status="queued",
+        ingestion_status="queued",
+        indexing_status="pending",
+    )
 
 
 def schedule_ingestion(repo_url: str, auto_index: bool = True) -> IngestionSummary:
@@ -847,7 +1408,6 @@ def schedule_ingestion(repo_url: str, auto_index: bool = True) -> IngestionSumma
     from app.config import settings
 
     clean_url = validate_github_url(repo_url)
-    repo_id = uuid.uuid4().hex[:12]
 
     with _jobs_lock:
         existing_id = _active_urls.get(clean_url)
@@ -866,6 +1426,7 @@ def schedule_ingestion(repo_url: str, auto_index: bool = True) -> IngestionSumma
                 f"Ingestion queue is currently full ({active_count} active jobs). Please try again shortly."
             )
 
+        repo_id = _next_unique_repo_id_locked()
         _prune_terminal_jobs_locked()
         _ingestion_jobs[repo_id] = IngestionStatusResponse(
             repo_id=repo_id,

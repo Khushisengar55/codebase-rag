@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Sidebar, SidebarNavId } from './components/Sidebar';
 import { Header, ThemeMode } from './components/Header';
+import { NeuralBackdrop } from './components/NeuralBackdrop';
 import { DashboardView } from './views/DashboardView';
 import { AnalyzerView } from './views/AnalyzerView';
 import { ChatView } from './views/ChatView';
 import { ExplorerView } from './views/ExplorerView';
-import { NavTab, IngestionSummary, ChatMessage, Citation, SearchMode } from './types';
+import { AuthView, parseAuthRouteFromUrl } from './views/AuthView';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { AuthViewMode, NavTab, IngestionSummary, ChatMessage, Citation, SearchMode } from './types';
 import { apiClient, ApiError } from './api/client';
 
 const THEME_STORAGE_KEY = 'codebase-rag-theme';
@@ -37,7 +40,18 @@ function mapNavToCoreView(nav: SidebarNavId): NavTab {
   }
 }
 
-export const App: React.FC = () => {
+const AppContent: React.FC = () => {
+  const { user, isAuthenticated, logout } = useAuth();
+  const [initialAuthRoute] = useState(() =>
+    typeof window !== 'undefined'
+      ? parseAuthRouteFromUrl(window.location.search, window.location.pathname)
+      : { mode: null, token: '' }
+  );
+  const [authMode, setAuthMode] = useState<AuthViewMode>(initialAuthRoute.mode ?? 'login');
+  const [resetToken, setResetToken] = useState<string>(initialAuthRoute.token);
+  const [forceResetScreen, setForceResetScreen] = useState<boolean>(
+    initialAuthRoute.mode === 'reset-password' && Boolean(initialAuthRoute.token)
+  );
   const [activeNav, setActiveNav] = useState<SidebarNavId>('dashboard');
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [backendHealthy, setBackendHealthy] = useState<boolean | null>(null);
@@ -49,6 +63,7 @@ export const App: React.FC = () => {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const inFlightReposRef = useRef<Set<string>>(new Set());
   const isMountedRef = useRef(true);
+  const prevUserIdRef = useRef<string | null>(null);
 
   const activeCoreView = mapNavToCoreView(activeNav);
 
@@ -58,6 +73,39 @@ export const App: React.FC = () => {
       isMountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const parsed = parseAuthRouteFromUrl(window.location.search, window.location.pathname);
+      if (parsed.mode) {
+        setAuthMode(parsed.mode);
+      }
+      if (parsed.token) {
+        setResetToken(parsed.token);
+        if (parsed.mode === 'reset-password') {
+          setForceResetScreen(true);
+        }
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
+    const currentUserId = user?.id ?? null;
+    if (prevUserIdRef.current !== currentUserId) {
+      if (prevUserIdRef.current !== null) {
+        inFlightReposRef.current.clear();
+        setActiveRepo(null);
+        setChatHistoryByRepo({});
+        setLoadingByRepo({});
+        setSelectedCitation(null);
+        setActiveNav('dashboard');
+      }
+      prevUserIdRef.current = currentUserId;
+    }
+  }, [user?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -134,7 +182,7 @@ export const App: React.FC = () => {
     }));
 
     try {
-      const data = await apiClient.sendChatMessage(targetRepoId, question, 5, activeMode);
+      const data = await apiClient.sendChatMessage(targetRepoId, question, undefined, activeMode);
       if (!isMountedRef.current) return;
 
       const botMsg: ChatMessage = {
@@ -144,6 +192,13 @@ export const App: React.FC = () => {
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         citations: data.citations || [],
         retrievedCount: data.retrieved_chunks_count,
+        distinctFilesCount:
+          typeof data.distinct_files_count === 'number'
+            ? data.distinct_files_count
+            : new Set((data.citations || []).map((c) => c.file_path)).size,
+        evidenceScope: data.evidence_scope,
+        queryIntent: data.query_intent,
+        retrievalPasses: data.retrieval_passes,
         searchMode: activeMode,
       };
 
@@ -190,8 +245,32 @@ export const App: React.FC = () => {
     setActiveNav('explorer');
   };
 
+  const handleLogout = () => {
+    setForceResetScreen(false);
+    setAuthMode('login');
+    logout();
+  };
+
+  if (!isAuthenticated || forceResetScreen) {
+    return (
+      <AuthView
+        mode={authMode}
+        onModeChange={setAuthMode}
+        initialResetToken={resetToken}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        backendHealthy={backendHealthy}
+        onResetCompleted={() => {
+          setForceResetScreen(false);
+          setResetToken('');
+        }}
+      />
+    );
+  }
+
   return (
     <div className="app-container">
+      <NeuralBackdrop variant="workspace" />
       <Sidebar
         activeNav={activeNav}
         onSelectNav={handleSelectNav}
@@ -199,6 +278,8 @@ export const App: React.FC = () => {
         backendHealthy={backendHealthy}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
+        user={user}
+        onLogout={handleLogout}
       />
 
       <div className="main-wrapper">
@@ -209,6 +290,8 @@ export const App: React.FC = () => {
           onToggleTheme={handleToggleTheme}
           backendHealthy={backendHealthy}
           onToggleMobile={() => setMobileSidebarOpen((prev) => !prev)}
+          user={user}
+          onLogout={handleLogout}
         />
 
         <main className="content-body">
@@ -252,5 +335,11 @@ export const App: React.FC = () => {
     </div>
   );
 };
+
+export const App: React.FC = () => (
+  <AuthProvider>
+    <AppContent />
+  </AuthProvider>
+);
 
 export default App;

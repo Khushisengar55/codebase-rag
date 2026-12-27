@@ -6,9 +6,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
+from app.routers.auth import router as auth_router
 from app.routers.ingest import router as ingest_router
 from app.routers.chat import router as chat_router
 from app.security import ApiProtectionMiddleware
+from app.services.database import init_database
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +29,8 @@ def _preload_model_worker() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Kick off background model preload on startup without blocking /health probes."""
+    """Initialize SQLite persistence and warm the local embedding model asynchronously."""
+    init_database()
     threading.Thread(
         target=_preload_model_worker,
         name="embedding_preload",
@@ -57,6 +60,7 @@ app.add_middleware(
 )
 
 # Register API routers
+app.include_router(auth_router)
 app.include_router(ingest_router)
 app.include_router(chat_router)
 

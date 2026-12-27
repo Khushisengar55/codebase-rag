@@ -388,3 +388,706 @@ class TestRealTimeIngestionProgress:
         assert stored_summary.repo_id == summary.repo_id
         assert stored_files == []
 
+
+class TestLocalFolderUploadIntegration:
+    """End-to-end integration tests for POST /api/ingest/upload and staging isolation."""
+
+    def test_upload_endpoint_stages_indexes_preserves_paths_and_cleans_temp(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import time
+        from fastapi.testclient import TestClient
+        from app.main import app
+        from app.services import ingestor as ing_mod
+        from app.services.pipeline import search_codebase
+
+        ing_mod._ingestion_jobs.clear()
+        ing_mod._ingestion_store.clear()
+
+        staging_parent = tmp_path / "staging"
+        staging_parent.mkdir()
+        real_mkdtemp = ing_mod.tempfile.mkdtemp
+        monkeypatch.setattr(
+            ing_mod.tempfile,
+            "mkdtemp",
+            lambda prefix="": real_mkdtemp(prefix=prefix, dir=str(staging_parent)),
+        )
+
+        vstore = ChromaVectorStore(
+            persist_dir=tmp_path / "chroma_upload", collection_name="test_upload"
+        )
+        emb_svc = create_mock_embedding_service()
+        monkeypatch.setattr("app.services.pipeline.get_embedding_provider", lambda: emb_svc)
+        monkeypatch.setattr("app.services.pipeline.get_vector_store", lambda **kw: vstore)
+        monkeypatch.setattr("app.services.vector_store.get_vector_store", lambda **kw: vstore)
+
+        client = TestClient(app)
+        files_payload = [
+            ("files", ("utils.py", b"def greet(name: str) -> str:\n    return f'hello {name}'\n", "text/x-python")),
+            ("files", ("main.py", b"from src.utils import greet\n\nprint(greet('world'))\n", "text/x-python")),
+            ("files", ("README.md", b"# Local Demo Project\nUses greet helper.\n", "text/markdown")),
+            ("files", ("config", b"[core]\n", "text/plain")),
+            ("files", ("index.js", b"export const ignored = 1;\n", "text/javascript")),
+            ("files", (".env", b"GROQ_API_KEY=gsk_super_secret\n", "text/plain")),
+            ("files", ("archive.zip", b"PK\x03\x04not_extracted", "application/zip")),
+        ]
+        form_data = {
+            "folder_name": "My Sample App",
+            "relative_paths": [
+                "src/utils.py",
+                "backend/main.py",
+                "README.md",
+                ".git/config",
+                "node_modules/pkg/index.js",
+                ".env",
+                "archive.zip",
+            ],
+        }
+
+        resp = client.post("/api/ingest/upload", files=files_payload, data=form_data)
+        assert resp.status_code == 200
+        queued = resp.json()
+        repo_id = queued["repo_id"]
+        assert len(repo_id) == 12
+        assert queued["repo_url"] == "local://My-Sample-App"
+        assert queued["status"] == "queued"
+
+        final_status = None
+        for _ in range(80):
+            sresp = client.get(f"/api/ingest/{repo_id}/status")
+            assert sresp.status_code == 200
+            final_status = sresp.json()
+            if final_status["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+        assert final_status is not None
+        assert final_status["status"] == "completed"
+        assert final_status["current_stage"] == "completed"
+        assert final_status["progress_percentage"] == 100.0
+        summary = final_status["summary"]
+        assert summary["files_processed"] == 3
+        assert summary["ignored_files"] == 4
+        assert summary["indexed_chunks"] == summary["total_chunks"] > 0
+
+        stored_chunks = vstore.get_repo_chunks(repo_id)
+        stored_paths = {chunk.file_path for chunk in stored_chunks}
+        assert stored_paths == {"src/utils.py", "backend/main.py", "README.md"}
+        assert all(chunk.start_line >= 1 for chunk in stored_chunks)
+
+        hits = search_codebase(
+            query="Where is greet defined?",
+            repo_id=repo_id,
+            top_k=3,
+            embedding_service=emb_svc,
+            vector_store=vstore,
+            search_mode="hybrid",
+        )
+        assert any(hit.file_path == "src/utils.py" for hit in hits)
+        assert list(staging_parent.iterdir()) == []
+
+    def test_validate_uploaded_relative_path_rejects_malicious_inputs(self, tmp_path: Path, monkeypatch):
+        from fastapi.testclient import TestClient
+        from app.main import app
+        from app.services import ingestor as ing_mod
+
+        malicious_paths = [
+            "",
+            "   ",
+            "../secret.py",
+            "src/../../etc/passwd",
+            "/etc/passwd",
+            "\\Windows\\System32\\cmd.exe",
+            "C:\\Users\\demo\\a.py",
+            "D:/repo/a.py",
+            "file:///etc/passwd",
+            "src/\x00evil.py",
+            "src/bad\nline.py",
+            "shortcut.lnk",
+            "nested/target.symlink",
+            "site.url",
+            "src/",
+        ]
+        for bad in malicious_paths:
+            with pytest.raises(ValueError):
+                ing_mod.validate_uploaded_relative_path(bad)
+
+        staging_parent = tmp_path / "bad_staging"
+        staging_parent.mkdir()
+        real_mkdtemp = ing_mod.tempfile.mkdtemp
+        monkeypatch.setattr(
+            ing_mod.tempfile,
+            "mkdtemp",
+            lambda prefix="": real_mkdtemp(prefix=prefix, dir=str(staging_parent)),
+        )
+
+        client = TestClient(app)
+        bad_resp = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("evil.py", b"print(1)\n", "text/x-python"))],
+            data={"relative_paths": ["../evil.py"]},
+        )
+        assert bad_resp.status_code == 400
+        assert "traversal" in bad_resp.json()["detail"].lower()
+
+        mismatch_resp = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("a.py", b"x = 1\n", "text/x-python"))],
+            data={"relative_paths": ["a.py", "b.py"]},
+        )
+        assert mismatch_resp.status_code == 400
+        assert "mismatch" in mismatch_resp.json()["detail"].lower()
+        assert list(staging_parent.iterdir()) == []
+
+    def test_stage_uploaded_directory_enforces_limits_and_rejects_archives_only(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from app.services import ingestor as ing_mod
+
+        staging_parent = tmp_path / "limit_staging"
+        staging_parent.mkdir()
+        real_mkdtemp = ing_mod.tempfile.mkdtemp
+        monkeypatch.setattr(
+            ing_mod.tempfile,
+            "mkdtemp",
+            lambda prefix="": real_mkdtemp(prefix=prefix, dir=str(staging_parent)),
+        )
+
+        with pytest.raises(ValueError, match="exceeds maximum allowed limit"):
+            ing_mod.stage_uploaded_directory(
+                [("a.py", b"x = 1\n" * 10)],
+                max_repo_disk_bytes=16,
+                max_files=10,
+            )
+
+        with pytest.raises(ValueError, match="file limit"):
+            ing_mod.stage_uploaded_directory(
+                [("a.py", b"x = 1\n"), ("b.py", b"y = 2\n")],
+                max_repo_disk_bytes=10_000,
+                max_files=1,
+            )
+
+        with pytest.raises(ValueError, match="No supported source code files"):
+            ing_mod.stage_uploaded_directory(
+                [("repo.zip", b"PK\x03\x04"), (".env", b"KEY=val")],
+                max_repo_disk_bytes=10_000,
+                max_files=10,
+            )
+
+        with pytest.raises(ValueError, match="Duplicate relative file path"):
+            ing_mod.stage_uploaded_directory(
+                [("src/a.py", b"x = 1\n"), ("src\\a.py", b"x = 2\n")],
+                max_repo_disk_bytes=10_000,
+                max_files=10,
+            )
+
+        assert list(staging_parent.iterdir()) == []
+
+    def test_upload_cleans_staging_dir_and_marks_failed_on_indexing_error(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import time
+        from fastapi.testclient import TestClient
+        from app.main import app
+        from app.services import ingestor as ing_mod
+
+        ing_mod._ingestion_jobs.clear()
+        ing_mod._ingestion_store.clear()
+
+        staging_parent = tmp_path / "fail_staging"
+        staging_parent.mkdir()
+        real_mkdtemp = ing_mod.tempfile.mkdtemp
+        monkeypatch.setattr(
+            ing_mod.tempfile,
+            "mkdtemp",
+            lambda prefix="": real_mkdtemp(prefix=prefix, dir=str(staging_parent)),
+        )
+
+        failing_vstore = ChromaVectorStore(
+            persist_dir=tmp_path / "chroma_fail", collection_name="test_upload_fail"
+        )
+        monkeypatch.setattr(
+            failing_vstore,
+            "upsert_chunks",
+            lambda chunks, embeddings, **kw: (_ for _ in ()).throw(
+                RuntimeError("simulated chroma write failure")
+            ),
+        )
+        emb_svc = create_mock_embedding_service()
+        monkeypatch.setattr("app.services.pipeline.get_embedding_provider", lambda: emb_svc)
+        monkeypatch.setattr("app.services.pipeline.get_vector_store", lambda **kw: failing_vstore)
+        monkeypatch.setattr("app.services.vector_store.get_vector_store", lambda **kw: failing_vstore)
+
+        client = TestClient(app)
+        resp = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("app.py", b"def run():\n    return 42\n", "text/x-python"))],
+            data={"folder_name": "Broken App", "relative_paths": ["app.py"]},
+        )
+        assert resp.status_code == 200
+        repo_id = resp.json()["repo_id"]
+
+        final_status = None
+        for _ in range(80):
+            sresp = client.get(f"/api/ingest/{repo_id}/status")
+            final_status = sresp.json()
+            if final_status["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+        assert final_status is not None
+        assert final_status["status"] == "failed"
+        assert final_status["indexed_chunks"] == 0
+        assert "simulated chroma write failure" in (final_status["error_message"] or "")
+        assert list(staging_parent.iterdir()) == []
+
+    def test_upload_capacity_limit_unique_ids_and_github_ingest_unaffected(
+        self, mini_repo: Path, tmp_path: Path, monkeypatch
+    ):
+        import shutil
+        import threading
+        import time
+        from dataclasses import replace
+        from fastapi.testclient import TestClient
+        from app.config import settings
+        from app.main import app
+        from app.services import ingestor as ing_mod
+
+        ing_mod._ingestion_jobs.clear()
+        ing_mod._ingestion_store.clear()
+
+        staging_parent = tmp_path / "cap_staging"
+        staging_parent.mkdir()
+        real_mkdtemp = ing_mod.tempfile.mkdtemp
+        monkeypatch.setattr(
+            ing_mod.tempfile,
+            "mkdtemp",
+            lambda prefix="": real_mkdtemp(prefix=prefix, dir=str(staging_parent)),
+        )
+
+        vstore = ChromaVectorStore(
+            persist_dir=tmp_path / "chroma_cap", collection_name="test_upload_cap"
+        )
+        emb_svc = create_mock_embedding_service()
+        gate = threading.Event()
+        real_scan = ing_mod.scan_eligible_file_paths
+
+        def gated_scan(
+            repo_root,
+            max_file_size=ing_mod.DEFAULT_MAX_FILE_SIZE,
+            progress_callback=None,
+            max_files=None,
+            cancel_check=None,
+        ):
+            gate.wait(timeout=3.0)
+            return real_scan(
+                repo_root,
+                max_file_size=max_file_size,
+                progress_callback=progress_callback,
+                max_files=max_files,
+                cancel_check=cancel_check,
+            )
+
+        monkeypatch.setattr(ing_mod, "scan_eligible_file_paths", gated_scan)
+        monkeypatch.setattr(ing_mod, "clone_repository", lambda url, target_dir: shutil.copytree(mini_repo, target_dir))
+        monkeypatch.setattr("app.services.pipeline.get_embedding_provider", lambda: emb_svc)
+        monkeypatch.setattr("app.services.pipeline.get_vector_store", lambda **kw: vstore)
+        monkeypatch.setattr("app.services.vector_store.get_vector_store", lambda **kw: vstore)
+        monkeypatch.setattr("app.config.settings", replace(settings, max_queued_ingestion_jobs=2))
+
+        client = TestClient(app)
+        repo_ids: list[str] = []
+        try:
+            r1 = client.post(
+                "/api/ingest/upload",
+                files=[("files", ("a.py", b"def a(): return 1\n", "text/x-python"))],
+                data={"folder_name": "same-app", "relative_paths": ["a.py"]},
+            )
+            r2 = client.post(
+                "/api/ingest/upload",
+                files=[("files", ("b.py", b"def b(): return 2\n", "text/x-python"))],
+                data={"folder_name": "same-app", "relative_paths": ["b.py"]},
+            )
+            assert r1.status_code == 200
+            assert r2.status_code == 200
+            id1 = r1.json()["repo_id"]
+            id2 = r2.json()["repo_id"]
+            assert id1 != id2
+            repo_ids.extend([id1, id2])
+
+            r3 = client.post(
+                "/api/ingest/upload",
+                files=[("files", ("c.py", b"def c(): return 3\n", "text/x-python"))],
+                data={"folder_name": "same-app", "relative_paths": ["c.py"]},
+            )
+            assert r3.status_code == 429
+            assert "queue is currently full" in r3.json()["detail"].lower()
+        finally:
+            gate.set()
+            for rid in repo_ids:
+                for _ in range(80):
+                    st = ing_mod.get_ingestion_status(rid)
+                    if st is not None and st.status in ("completed", "failed"):
+                        break
+                    time.sleep(0.05)
+
+        gh_resp = client.post("/api/ingest", json={"repo_url": "https://github.com/test/mini_gh.git"})
+        assert gh_resp.status_code == 200
+        gh_id = gh_resp.json()["repo_id"]
+        for _ in range(80):
+            st = ing_mod.get_ingestion_status(gh_id)
+            if st is not None and st.status in ("completed", "failed"):
+                assert st.status == "completed"
+                break
+            time.sleep(0.05)
+        assert list(staging_parent.iterdir()) == []
+
+
+class TestResumableBatchedUploadSessions:
+    """Tests for large resumable batched uploads, transactional retries, disk checks, streaming, and cleanup."""
+
+    def test_resumable_batched_upload_session_finalize_and_streaming_batches(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import time
+        from dataclasses import replace
+        from fastapi.testclient import TestClient
+        from app.config import settings
+        from app.main import app
+        from app.services import ingestor as ing_mod
+        from app.services import upload_sessions as up_mod
+
+        ing_mod._ingestion_jobs.clear()
+        ing_mod._ingestion_store.clear()
+        up_mod.clear_all_upload_sessions()
+
+        staging_parent = tmp_path / "session_staging"
+        staging_parent.mkdir()
+        real_mkdtemp = ing_mod.tempfile.mkdtemp
+        monkeypatch.setattr(
+            ing_mod.tempfile,
+            "mkdtemp",
+            lambda prefix="": real_mkdtemp(prefix=prefix, dir=str(staging_parent)),
+        )
+
+        # Force tiny streaming batch size (2 files at a time) across 5 uploaded files
+        monkeypatch.setattr(
+            "app.config.settings",
+            replace(
+                settings,
+                upload_batch_max_files=3,
+                upload_batch_max_bytes=50_000,
+                max_upload_total_bytes=200_000,
+                max_repo_disk_bytes=200_000,
+                max_files_per_repo=20,
+                max_chunks_per_repo=500,
+                ingest_file_batch_size=2,
+            ),
+        )
+
+        vstore = ChromaVectorStore(
+            persist_dir=tmp_path / "chroma_batch", collection_name="test_batch"
+        )
+        emb_svc = create_mock_embedding_service()
+        monkeypatch.setattr("app.services.pipeline.get_embedding_provider", lambda: emb_svc)
+        monkeypatch.setattr("app.services.pipeline.get_vector_store", lambda **kw: vstore)
+        monkeypatch.setattr("app.services.vector_store.get_vector_store", lambda **kw: vstore)
+
+        client = TestClient(app)
+        create_resp = client.post(
+            "/api/ingest/upload/sessions",
+            json={"folder_name": "BigMonorepo", "total_files": 5, "total_bytes": 512},
+        )
+        assert create_resp.status_code == 200
+        sess = create_resp.json()
+        sid = sess["session_id"]
+        assert sess["max_batch_files"] == 3
+        assert sess["max_batch_bytes"] == 50_000
+
+        # Batch 0 (3 files: 2 code + 1 ignored archive)
+        b0 = client.post(
+            "/api/ingest/upload/batch",
+            files=[
+                ("files", ("a.py", b"def alpha():\n    return 1\n", "text/x-python")),
+                ("files", ("b.py", b"def beta():\n    return 2\n", "text/x-python")),
+                ("files", ("skip.zip", b"PK\x03\x04", "application/zip")),
+            ],
+            data={"session_id": sid, "batch_index": "0", "relative_paths": ["pkg/a.py", "pkg/b.py", "skip.zip"]},
+        )
+        assert b0.status_code == 200
+        b0_json = b0.json()
+        assert b0_json["batch_files_staged"] == 2
+        assert b0_json["batch_files_ignored"] == 1
+        assert b0_json["already_committed"] is False
+
+        # Re-submitting committed batch 0 is idempotent (no duplicate path error)
+        b0_idem = client.post(
+            "/api/ingest/upload/batch",
+            files=[
+                ("files", ("a.py", b"def alpha():\n    return 1\n", "text/x-python")),
+                ("files", ("b.py", b"def beta():\n    return 2\n", "text/x-python")),
+                ("files", ("skip.zip", b"PK\x03\x04", "application/zip")),
+            ],
+            data={"session_id": sid, "batch_index": "0", "relative_paths": ["pkg/a.py", "pkg/b.py", "skip.zip"]},
+        )
+        assert b0_idem.status_code == 200
+        assert b0_idem.json()["already_committed"] is True
+
+        # Batch 1 failed mid-way due to bad path traversal -> must rollback batch 1 so retry succeeds
+        b1_fail = client.post(
+            "/api/ingest/upload/batch",
+            files=[
+                ("files", ("c.py", b"def gamma():\n    return 3\n", "text/x-python")),
+                ("files", ("evil.py", b"bad", "text/x-python")),
+            ],
+            data={"session_id": sid, "batch_index": "1", "relative_paths": ["pkg/c.py", "../evil.py"]},
+        )
+        assert b1_fail.status_code == 400
+
+        # Retry batch 1 cleanly with valid paths
+        b1_retry = client.post(
+            "/api/ingest/upload/batch",
+            files=[
+                ("files", ("c.py", b"def gamma():\n    return 3\n", "text/x-python")),
+                ("files", ("main.py", b"from pkg.a import alpha\n", "text/x-python")),
+                ("files", ("README.md", b"# BigMonorepo\nDocs here.\n", "text/markdown")),
+            ],
+            data={
+                "session_id": sid,
+                "batch_index": "1",
+                "relative_paths": ["pkg/c.py", "main.py", "README.md"],
+            },
+        )
+        assert b1_retry.status_code == 200
+        assert b1_retry.json()["staged_files_count"] == 5
+
+        fin = client.post("/api/ingest/upload/finalize", json={"session_id": sid})
+        assert fin.status_code == 200
+        repo_id = fin.json()["repo_id"]
+        assert fin.json()["repo_url"] == "local://BigMonorepo"
+
+        final_st = None
+        for _ in range(100):
+            st = client.get(f"/api/ingest/{repo_id}/status").json()
+            if st["status"] in ("completed", "failed"):
+                final_st = st
+                break
+            time.sleep(0.05)
+
+        assert final_st is not None
+        assert final_st["status"] == "completed"
+        assert final_st["summary"]["files_processed"] == 5
+        assert {c.file_path for c in vstore.get_repo_chunks(repo_id)} == {
+            "pkg/a.py", "pkg/b.py", "pkg/c.py", "main.py", "README.md"
+        }
+        assert list(staging_parent.iterdir()) == []
+
+    def test_upload_session_limits_disk_space_check_cleanup_and_streaming_chunk_cap(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import shutil
+        import time
+        from collections import namedtuple
+        from dataclasses import replace
+        from fastapi.testclient import TestClient
+        from app.config import settings
+        from app.main import app
+        from app.services import ingestor as ing_mod
+        from app.services import upload_sessions as up_mod
+
+        up_mod.clear_all_upload_sessions()
+        ing_mod._ingestion_jobs.clear()
+
+        staging_parent = tmp_path / "sess_guard"
+        staging_parent.mkdir()
+        real_mkdtemp = ing_mod.tempfile.mkdtemp
+        monkeypatch.setattr(
+            ing_mod.tempfile,
+            "mkdtemp",
+            lambda prefix="": real_mkdtemp(prefix=prefix, dir=str(staging_parent)),
+        )
+
+        # 1. Disk space exhaustion check cleans temp dir cleanly
+        DiskUsage = namedtuple("DiskUsage", "total used free")
+        monkeypatch.setattr(shutil, "disk_usage", lambda p: DiskUsage(10_000, 9_900, 100))
+        with pytest.raises(ValueError, match="Insufficient"):
+            up_mod.create_upload_session(folder_name="LowDisk", total_files=2, total_bytes=1000)
+        assert list(staging_parent.iterdir()) == []
+
+        # Restore healthy disk usage
+        monkeypatch.setattr(shutil, "disk_usage", lambda p: DiskUsage(100_000_000_000, 10_000_000, 90_000_000_000))
+        monkeypatch.setattr(
+            "app.config.settings",
+            replace(
+                settings,
+                upload_batch_max_files=2,
+                upload_batch_max_bytes=120,
+                max_upload_total_bytes=200,
+                max_repo_disk_bytes=200,
+                max_files_per_repo=5,
+                max_chunks_per_repo=2,
+                ingest_file_batch_size=1,
+            ),
+        )
+
+        client = TestClient(app)
+
+        # Exceed total file limit
+        assert client.post(
+            "/api/ingest/upload/sessions",
+            json={"folder_name": "TooMany", "total_files": 6, "total_bytes": 50},
+        ).status_code == 400
+
+        # Exceed total size limit
+        assert client.post(
+            "/api/ingest/upload/sessions",
+            json={"folder_name": "TooBig", "total_files": 2, "total_bytes": 201},
+        ).status_code == 400
+
+        # Create valid session and verify cancel deletes temp dir
+        s_cancel = client.post(
+            "/api/ingest/upload/sessions",
+            json={"folder_name": "CancelMe", "total_files": 2, "total_bytes": 40},
+        ).json()["session_id"]
+        assert client.delete(f"/api/ingest/upload/sessions/{s_cancel}").status_code == 200
+        assert list(staging_parent.iterdir()) == []
+
+        # Expired session auto-cleans temp dir
+        s_exp = client.post(
+            "/api/ingest/upload/sessions",
+            json={"folder_name": "ExpireMe", "total_files": 1, "total_bytes": 20},
+        ).json()["session_id"]
+        assert up_mod.cleanup_expired_upload_sessions(now_ts=time.time() + 999_999) >= 1
+        assert list(staging_parent.iterdir()) == []
+
+        # Batch size / count + duplicate path + symlink + streaming chunk limit enforcement
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_cap2", collection_name="test_cap2")
+        emb_svc = create_mock_embedding_service()
+        monkeypatch.setattr("app.services.pipeline.get_embedding_provider", lambda: emb_svc)
+        monkeypatch.setattr("app.services.pipeline.get_vector_store", lambda **kw: vstore)
+
+        s_lim = client.post(
+            "/api/ingest/upload/sessions",
+            json={"folder_name": "ChunkCap", "total_files": 3, "total_bytes": 150},
+        ).json()["session_id"]
+
+        # Exceed per-batch file count (2)
+        assert client.post(
+            "/api/ingest/upload/batch",
+            files=[
+                ("files", ("1.py", b"x=1", "text/x-python")),
+                ("files", ("2.py", b"x=2", "text/x-python")),
+                ("files", ("3.py", b"x=3", "text/x-python")),
+            ],
+            data={"session_id": s_lim, "batch_index": "0", "relative_paths": ["a.py", "b.py", "c.py"]},
+        ).status_code == 400
+
+        # Stage 3 files generating > max_chunks_per_repo (2)
+        assert client.post(
+            "/api/ingest/upload/batch",
+            files=[
+                ("files", ("f1.py", b"def f1():\n    return 1\n", "text/x-python")),
+                ("files", ("f2.py", b"def f2():\n    return 2\n", "text/x-python")),
+            ],
+            data={"session_id": s_lim, "batch_index": "0", "relative_paths": ["f1.py", "f2.py"]},
+        ).status_code == 200
+        # Duplicate path across batches fails cleanly
+        assert client.post(
+            "/api/ingest/upload/batch",
+            files=[("files", ("f1.py", b"def dup():\n    return 0\n", "text/x-python"))],
+            data={"session_id": s_lim, "batch_index": "1", "relative_paths": ["f1.py"]},
+        ).status_code == 400
+        assert client.post(
+            "/api/ingest/upload/batch",
+            files=[("files", ("f3.py", b"def f3():\n    return 3\n", "text/x-python"))],
+            data={"session_id": s_lim, "batch_index": "1", "relative_paths": ["f3.py"]},
+        ).status_code == 200
+
+        fin = client.post("/api/ingest/upload/finalize", json={"session_id": s_lim})
+        assert fin.status_code == 200
+        repo_id = fin.json()["repo_id"]
+        final_st = None
+        for _ in range(100):
+            st = client.get(f"/api/ingest/{repo_id}/status").json()
+            if st["status"] in ("completed", "failed"):
+                final_st = st
+                break
+            time.sleep(0.05)
+
+        assert final_st is not None
+        assert final_st["status"] == "failed"
+        assert "chunks" in (final_st["error_message"] or "")
+        # Verify rollback removed partial vectors from earlier streaming batch
+        assert vstore.count(repo_id=repo_id) == 0
+        assert list(staging_parent.iterdir()) == []
+    def test_background_job_cancellation_rolls_back_and_cleans_up(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import threading
+        import time
+        from dataclasses import replace
+        from fastapi.testclient import TestClient
+        from app.config import settings
+        from app.main import app
+        from app.services import ingestor as ing_mod
+
+        ing_mod._ingestion_jobs.clear()
+        staging_parent = tmp_path / "cancel_staging"
+        staging_parent.mkdir()
+        real_mkdtemp = ing_mod.tempfile.mkdtemp
+        monkeypatch.setattr(
+            ing_mod.tempfile,
+            "mkdtemp",
+            lambda prefix="": real_mkdtemp(prefix=prefix, dir=str(staging_parent)),
+        )
+        monkeypatch.setattr(
+            "app.config.settings",
+            replace(settings, ingest_file_batch_size=1),
+        )
+
+        vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_canc", collection_name="test_canc")
+        emb_svc = create_mock_embedding_service()
+        entered = threading.Event()
+        release = threading.Event()
+        real_read = ing_mod._read_processed_file
+
+        def slow_read(*args, **kwargs):
+            entered.set()
+            release.wait(timeout=3.0)
+            return real_read(*args, **kwargs)
+
+        monkeypatch.setattr(ing_mod, "_read_processed_file", slow_read)
+        monkeypatch.setattr("app.services.pipeline.get_embedding_provider", lambda: emb_svc)
+        monkeypatch.setattr("app.services.pipeline.get_vector_store", lambda **kw: vstore)
+
+        client = TestClient(app)
+        resp = client.post(
+            "/api/ingest/upload",
+            files=[
+                ("files", ("a.py", b"def a(): return 1\n", "text/x-python")),
+                ("files", ("b.py", b"def b(): return 2\n", "text/x-python")),
+            ],
+            data={"folder_name": "CancApp", "relative_paths": ["a.py", "b.py"]},
+        )
+        assert resp.status_code == 200
+        repo_id = resp.json()["repo_id"]
+
+        assert entered.wait(timeout=3.0)
+        cancel_resp = client.post(f"/api/ingest/{repo_id}/cancel")
+        assert cancel_resp.status_code == 200
+        release.set()
+
+        final_st = None
+        for _ in range(80):
+            st = client.get(f"/api/ingest/{repo_id}/status").json()
+            if st["status"] in ("completed", "failed"):
+                final_st = st
+                break
+            time.sleep(0.05)
+
+        assert final_st is not None
+        assert final_st["status"] == "failed"
+        assert "cancel" in (final_st["error_message"] or "").lower()
+        assert vstore.count(repo_id=repo_id) == 0
+        assert list(staging_parent.iterdir()) == []
+

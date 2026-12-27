@@ -1,6 +1,6 @@
 import React from 'react';
-import { Menu, Terminal, Sparkles, Moon, Sun } from 'lucide-react';
-import { IngestionSummary } from '../types';
+import { Menu, Terminal, Sparkles, Moon, Sun, LogOut } from 'lucide-react';
+import { IngestionSummary, UserProfile } from '../types';
 import { SidebarNavId } from './Sidebar';
 
 export type ThemeMode = 'dark' | 'light';
@@ -12,6 +12,8 @@ interface HeaderProps {
   onToggleTheme: () => void;
   backendHealthy: boolean | null;
   onToggleMobile: () => void;
+  user?: UserProfile | null;
+  onLogout?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -21,6 +23,8 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleTheme,
   backendHealthy,
   onToggleMobile,
+  user,
+  onLogout,
 }) => {
   const getNavTitle = (nav: SidebarNavId) => {
     switch (nav) {
@@ -51,22 +55,20 @@ export const Header: React.FC<HeaderProps> = ({
           onClick={onToggleMobile}
           aria-label="Open navigation menu"
           style={{
-            background: 'var(--bg-tertiary)',
-            border: '1px solid var(--border-default)',
-            borderRadius: '6px',
-            color: 'var(--text-primary)',
-            cursor: 'pointer',
             display: 'none',
             alignItems: 'center',
             justifyContent: 'center',
             padding: '6px',
+            borderRadius: '6px',
           }}
-          className="mobile-menu-btn"
+          className="header-action-btn mobile-menu-btn"
         >
           <Menu size={18} />
         </button>
         <div className="top-title">
-          <Terminal size={17} color="var(--accent-cyan)" style={{ flexShrink: 0 }} />
+          <span className="header-title-icon">
+            <Terminal size={15} color="var(--accent-cyan)" />
+          </span>
           <h2>{getNavTitle(activeNav)}</h2>
         </div>
       </div>
@@ -86,18 +88,7 @@ export const Header: React.FC<HeaderProps> = ({
         )}
 
         <div
-          className="header-stack-pill"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            background: 'var(--bg-tertiary)',
-            padding: '5px 10px',
-            borderRadius: '6px',
-            border: '1px solid var(--border-default)',
-            fontSize: '0.73rem',
-            color: 'var(--text-secondary)',
-          }}
+          className="header-stack-pill header-stack-chip"
           title={
             backendHealthy === true
               ? 'FastAPI backend connected (MiniLM + GroqCloud + ChromaDB)'
@@ -113,22 +104,9 @@ export const Header: React.FC<HeaderProps> = ({
         <button
           type="button"
           onClick={onToggleTheme}
+          className="header-action-btn"
           aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
           title={theme === 'dark' ? 'Switch to Light Mode (Premium Arctic)' : 'Switch to Dark Mode (Midnight Graphite)'}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '6px',
-            padding: '6px 10px',
-            borderRadius: '8px',
-            border: '1px solid var(--border-default)',
-            background: 'var(--bg-tertiary)',
-            color: 'var(--text-primary)',
-            fontSize: '0.75rem',
-            fontWeight: 600,
-            cursor: 'pointer',
-            transition: 'all 0.15s ease',
-          }}
         >
           {theme === 'dark' ? (
             <>
@@ -142,6 +120,19 @@ export const Header: React.FC<HeaderProps> = ({
             </>
           )}
         </button>
+
+        {user && onLogout && (
+          <button
+            type="button"
+            onClick={onLogout}
+            className="header-action-btn header-signout-btn"
+            aria-label="Sign out"
+            title={`Sign out (${user.email})`}
+          >
+            <LogOut size={14} color="var(--accent-rose)" />
+            <span className="header-stack-pill">Sign Out</span>
+          </button>
+        )}
       </div>
     </header>
   );

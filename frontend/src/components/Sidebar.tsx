@@ -10,8 +10,10 @@ import {
   ShieldAlert,
   Database,
   X,
+  User as UserIcon,
+  LogOut,
 } from 'lucide-react';
-import { IngestionSummary } from '../types';
+import { IngestionSummary, UserProfile } from '../types';
 
 export type SidebarNavId =
   | 'dashboard'
@@ -30,6 +32,8 @@ interface SidebarProps {
   backendHealthy: boolean | null;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  user?: UserProfile | null;
+  onLogout?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -39,21 +43,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
   backendHealthy,
   mobileOpen,
   onCloseMobile,
+  user,
+  onLogout,
 }) => {
   const navItems: {
     id: SidebarNavId;
     label: string;
     icon: React.ReactNode;
     group: 'workspace' | 'intelligence';
+    accent: string;
   }[] = [
-      { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={17} />, group: 'workspace' },
-      { id: 'analyzer', label: 'Repository Analyzer', icon: <GitBranch size={17} />, group: 'workspace' },
-      { id: 'chat', label: 'AI Chat', icon: <MessageSquare size={17} />, group: 'workspace' },
-      { id: 'explorer', label: 'Source Explorer', icon: <FileCode2 size={17} />, group: 'workspace' },
-      { id: 'graph', label: 'Dependency Graph', icon: <GitFork size={17} />, group: 'intelligence' },
-      { id: 'impact', label: 'Change Impact', icon: <Activity size={17} />, group: 'intelligence' },
-      { id: 'evaluation', label: 'RAG Evaluation', icon: <Gauge size={17} />, group: 'intelligence' },
-      { id: 'review', label: 'AI Code Review', icon: <ShieldAlert size={17} />, group: 'intelligence' },
+      { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={16} />, group: 'workspace', accent: 'var(--accent-cyan)' },
+      { id: 'analyzer', label: 'Repository Analyzer', icon: <GitBranch size={16} />, group: 'workspace', accent: 'var(--accent-emerald)' },
+      { id: 'chat', label: 'AI Chat', icon: <MessageSquare size={16} />, group: 'workspace', accent: 'var(--accent-blue)' },
+      { id: 'explorer', label: 'Source Explorer', icon: <FileCode2 size={16} />, group: 'workspace', accent: 'var(--accent-violet)' },
+      { id: 'graph', label: 'Dependency Graph', icon: <GitFork size={16} />, group: 'intelligence', accent: 'var(--accent-cyan)' },
+      { id: 'impact', label: 'Change Impact', icon: <Activity size={16} />, group: 'intelligence', accent: 'var(--accent-amber)' },
+      { id: 'evaluation', label: 'RAG Evaluation', icon: <Gauge size={16} />, group: 'intelligence', accent: 'var(--accent-indigo)' },
+      { id: 'review', label: 'AI Code Review', icon: <ShieldAlert size={16} />, group: 'intelligence', accent: 'var(--accent-emerald)' },
     ];
 
   const workspaceItems = navItems.filter((i) => i.group === 'workspace');
@@ -72,15 +79,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         className={`nav-item ${isActive ? 'active' : ''}`}
       >
         <span
-          style={{
-            color: isActive
-              ? item.group === 'intelligence'
-                ? 'var(--accent-violet)'
-                : 'var(--accent-cyan)'
-              : 'inherit',
-            display: 'inline-flex',
-            alignItems: 'center',
-          }}
+          className={`nav-item-icon ${isActive ? 'active' : ''}`}
+          style={{ color: item.accent }}
         >
           {item.icon}
         </span>
@@ -93,15 +93,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     <>
       {mobileOpen && (
         <div
+          className="sidebar-backdrop"
           onClick={onCloseMobile}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(0, 0, 0, 0.58)',
-            backdropFilter: 'blur(3px)',
-            WebkitBackdropFilter: 'blur(3px)',
-            zIndex: 45,
-          }}
         />
       )}
       <aside className={`sidebar ${mobileOpen ? 'mobile-open' : ''}`}>
@@ -117,62 +110,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={onCloseMobile}
+              className="sidebar-close-btn"
               aria-label="Close navigation menu"
               style={{
                 marginLeft: 'auto',
                 background: 'transparent',
-                border: 'none',
-                color: 'var(--text-muted)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '6px',
+                color: 'var(--text-secondary)',
                 cursor: 'pointer',
                 display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
                 padding: '4px',
+                flexShrink: 0,
               }}
             >
-              <X size={20} />
+              <X size={18} />
             </button>
           )}
         </div>
 
         <nav className="sidebar-nav" aria-label="Primary navigation">
-          <div
-            style={{
-              fontSize: '0.68rem',
-              fontWeight: 700,
-              color: 'var(--text-muted)',
-              textTransform: 'uppercase',
-              letterSpacing: '0.07em',
-              padding: '2px 12px 4px',
-            }}
-          >
+          <div className="sidebar-section-label">
             Workspace
           </div>
           {workspaceItems.map(renderNavButton)}
 
-          <div
-            style={{
-              fontSize: '0.68rem',
-              fontWeight: 700,
-              color: 'var(--text-muted)',
-              textTransform: 'uppercase',
-              letterSpacing: '0.07em',
-              padding: '14px 12px 4px',
-              marginTop: '4px',
-              borderTop: '1px solid var(--border-subtle)',
-            }}
-          >
+          <div className="sidebar-section-label sidebar-section-divider">
             Intelligence
           </div>
           {intelligenceItems.map(renderNavButton)}
         </nav>
 
-        <div className="sidebar-footer" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          <div className="repo-pill">
+        <div className="sidebar-footer">
+          <div className="repo-pill sidebar-workspace-pill">
             <div className="repo-pill-label">Active Workspace</div>
             <div className="repo-pill-value" title={activeRepo?.repo_url}>
               {activeRepo ? activeRepo.repo_url.replace('https://github.com/', '') : 'No Repository Selected'}
             </div>
             {activeRepo && (
-              <div style={{ marginTop: '6px', display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <div className="sidebar-workspace-meta" style={{ marginTop: '6px', display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                 <span className="badge badge-success" style={{ fontSize: '0.65rem' }}>
                   <span className="status-dot"></span>
                   {activeRepo.indexed_chunks} chunks
@@ -184,16 +162,60 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
 
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              fontSize: '0.7rem',
-              color: 'var(--text-muted)',
-              padding: '0 2px',
-            }}
-          >
+          {user && (
+            <div className="repo-pill sidebar-user-pill">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+                <UserIcon size={14} color="var(--accent-cyan)" style={{ flexShrink: 0 }} />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div
+                    style={{
+                      fontSize: '0.75rem',
+                      fontWeight: 600,
+                      color: 'var(--text-primary)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {user.full_name}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: '0.66rem',
+                      color: 'var(--text-muted)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {user.email}
+                  </div>
+                </div>
+              </div>
+              {onLogout && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCloseMobile();
+                    onLogout();
+                  }}
+                  className="header-action-btn header-signout-btn"
+                  aria-label="Sign out"
+                  title="Sign out"
+                  style={{
+                    borderRadius: '6px',
+                    padding: '5px',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <LogOut size={13} color="var(--accent-rose)" />
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="sidebar-api-status">
             <span>API Status</span>
             <span
               style={{

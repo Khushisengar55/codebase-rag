@@ -217,3 +217,244 @@ def test_ingest_router_sanitizes_unexpected_500_errors(monkeypatch):
         assert "gsk_Secret" not in detail
         assert "/secret/local/path" not in detail
         assert "Please try again later" in detail
+
+
+def test_middleware_separates_json_and_upload_body_size_limits(tmp_path: Path, monkeypatch):
+    from app.schemas import IngestionSummary
+
+    monkeypatch.setattr(
+        "app.security.settings",
+        replace(
+            settings,
+            max_request_body_bytes=1024,
+            max_upload_body_bytes=4096,
+            rate_limit_enabled=False,
+            api_access_token="",
+        ),
+    )
+
+    dummy_tmp = tmp_path / "staged"
+    dummy_repo = dummy_tmp / "repo"
+    dummy_repo.mkdir(parents=True)
+    monkeypatch.setattr(
+        "app.routers.ingest.stage_uploaded_directory",
+        lambda items: (dummy_tmp, dummy_repo, 0),
+    )
+    monkeypatch.setattr(
+        "app.routers.ingest.schedule_local_upload_ingestion",
+        lambda **kw: IngestionSummary(
+            repo_id="upload123456",
+            repo_url="local://demo",
+            status="queued",
+            ingestion_status="queued",
+            indexing_status="pending",
+        ),
+    )
+
+    client = TestClient(app)
+
+    # JSON routes continue enforcing max_request_body_bytes (1024 bytes)
+    json_over = client.post("/api/chat", json={"repo_id": "demo", "question": "x" * 1200})
+    assert json_over.status_code == 413
+
+    # Upload route permits payloads larger than 1024 bytes up to max_upload_body_bytes (4096 bytes)
+    medium_content = ("x = 1\n" * 300).encode("utf-8")  # ~1800 bytes (> 1024 and < 4096)
+    upload_ok = client.post(
+        "/api/ingest/upload",
+        files=[("files", ("app.py", medium_content, "text/x-python"))],
+        data={"relative_paths": ["app.py"]},
+    )
+    assert upload_ok.status_code == 200
+
+    # Upload route still rejects payloads exceeding max_upload_body_bytes (4096 bytes)
+    oversized_content = ("x = 1\n" * 900).encode("utf-8")  # ~5400 bytes > 4096
+    upload_over = client.post(
+        "/api/ingest/upload",
+        files=[("files", ("huge.py", oversized_content, "text/x-python"))],
+        data={"relative_paths": ["huge.py"]},
+    )
+    assert upload_over.status_code == 413
+    assert "exceeds maximum allowed size" in upload_over.json()["detail"]
+
+
+def test_middleware_rate_limits_upload_endpoint_under_ingest_rule(tmp_path: Path, monkeypatch):
+    from app.schemas import IngestionSummary
+
+    limiter = get_rate_limiter()
+    limiter.reset()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(
+        "app.security.settings",
+        replace(
+            settings,
+            rate_limit_enabled=True,
+            ingest_rate_limit_per_hour=1,
+            api_access_token="",
+        ),
+    )
+
+    dummy_tmp = tmp_path / "rl_staged"
+    dummy_repo = dummy_tmp / "repo"
+    dummy_repo.mkdir(parents=True)
+    monkeypatch.setattr(
+        "app.routers.ingest.stage_uploaded_directory",
+        lambda items: (dummy_tmp, dummy_repo, 0),
+    )
+    monkeypatch.setattr(
+        "app.routers.ingest.schedule_local_upload_ingestion",
+        lambda **kw: IngestionSummary(
+            repo_id="rlupload1234",
+            repo_url="local://demo",
+            status="queued",
+            ingestion_status="queued",
+            indexing_status="pending",
+        ),
+    )
+
+    client = TestClient(app)
+    headers = {"X-Forwarded-For": "203.0.113.55", "Origin": "http://localhost:5174"}
+    try:
+        first = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("a.py", b"x = 1\n", "text/x-python"))],
+            data={"relative_paths": ["a.py"]},
+            headers=headers,
+        )
+        assert first.status_code == 200
+
+        second = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("a.py", b"x = 1\n", "text/x-python"))],
+            data={"relative_paths": ["a.py"]},
+            headers=headers,
+        )
+        assert second.status_code == 429
+        assert int(second.headers["retry-after"]) >= 1
+    finally:
+        limiter.reset()
+
+
+def test_upload_router_sanitizes_unexpected_500_errors(tmp_path: Path, monkeypatch):
+    secret_err = RuntimeError("/secret/local/path failure with api_key=gsk_SecretLeakToken1234567890")
+    dummy_tmp = tmp_path / "err_staged"
+    dummy_repo = dummy_tmp / "repo"
+    dummy_repo.mkdir(parents=True)
+    monkeypatch.setattr(
+        "app.routers.ingest.stage_uploaded_directory",
+        lambda items: (dummy_tmp, dummy_repo, 0),
+    )
+    monkeypatch.setattr(
+        "app.routers.ingest.schedule_local_upload_ingestion",
+        lambda **kw: (_ for _ in ()).throw(secret_err),
+    )
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/ingest/upload",
+        files=[("files", ("a.py", b"x = 1\n", "text/x-python"))],
+        data={"relative_paths": ["a.py"]},
+    )
+    assert resp.status_code == 500
+    detail = resp.json()["detail"]
+    assert "gsk_Secret" not in detail
+    assert "/secret/local/path" not in detail
+    assert "Please try again later" in detail
+
+
+def test_middleware_separates_batch_upload_limits_and_ingest_rate_limit(tmp_path: Path, monkeypatch):
+    from app.schemas import IngestionSummary, UploadBatchResponse, UploadSessionResponse
+
+    limiter = get_rate_limiter()
+    limiter.reset()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(
+        "app.security.settings",
+        replace(
+            settings,
+            max_request_body_bytes=1024,
+            upload_batch_max_bytes=4096,
+            rate_limit_enabled=True,
+            ingest_rate_limit_per_hour=2,
+            api_access_token="",
+        ),
+    )
+
+    monkeypatch.setattr(
+        "app.routers.ingest.create_upload_session",
+        lambda **kw: UploadSessionResponse(
+            session_id="sess1234",
+            folder_name="demo",
+            expected_total_files=2,
+            expected_total_bytes=100,
+            max_batch_files=100,
+            max_batch_bytes=4096,
+            max_total_files=1000,
+            max_total_bytes=100000,
+            created_at="2026-01-01T00:00:00Z",
+            expires_at="2026-01-01T01:00:00Z",
+        ),
+    )
+    monkeypatch.setattr(
+        "app.routers.ingest.stage_upload_batch",
+        lambda **kw: UploadBatchResponse(
+            session_id="sess1234",
+            batch_index=kw["batch_index"],
+            batch_files_received=1,
+            batch_files_staged=1,
+            batch_files_ignored=0,
+            batch_bytes_received=50,
+            uploaded_files_count=1,
+            staged_files_count=1,
+            ignored_files_count=0,
+            uploaded_bytes=50,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.routers.ingest.finalize_upload_session",
+        lambda sid, auto_index=True: IngestionSummary(
+            repo_id="batchrepo123",
+            repo_url="local://demo",
+            status="queued",
+            ingestion_status="queued",
+            indexing_status="pending",
+        ),
+    )
+
+    client = TestClient(app)
+    headers = {"X-Forwarded-For": "198.51.100.77", "Origin": "http://localhost:5174"}
+    try:
+        # 1. Create session uses ingest slot 1 of 2
+        s_resp = client.post(
+            "/api/ingest/upload/sessions",
+            json={"folder_name": "demo", "total_files": 2, "total_bytes": 100},
+            headers=headers,
+        )
+        assert s_resp.status_code == 200
+
+        # 2. Multiple upload batches MUST NOT consume hourly ingest rate limit slots
+        for idx in range(5):
+            b_resp = client.post(
+                "/api/ingest/upload/batch",
+                files=[("files", ("a.py", b"x = 1\n" * 300, "text/x-python"))],
+                data={"session_id": "sess1234", "batch_index": str(idx), "relative_paths": ["a.py"]},
+                headers=headers,
+            )
+            assert b_resp.status_code == 200
+
+        # 3. Finalize uses ingest slot 2 of 2
+        f_resp = client.post(
+            "/api/ingest/upload/finalize",
+            json={"session_id": "sess1234"},
+            headers=headers,
+        )
+        assert f_resp.status_code == 200
+
+        # 4. Next session creation hits 429 ingest limit
+        blocked = client.post(
+            "/api/ingest/upload/sessions",
+            json={"folder_name": "demo2", "total_files": 1, "total_bytes": 10},
+            headers=headers,
+        )
+        assert blocked.status_code == 429
+    finally:
+        limiter.reset()
