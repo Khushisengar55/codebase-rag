@@ -126,9 +126,25 @@ def validate_api_token(headers: list[tuple[bytes, bytes]], expected_token: str) 
 
 
 def _rate_limit_rule(method: str, path: str) -> tuple[str, int, int] | None:
-    """Map expensive API endpoints to (scope, limit, window_seconds)."""
+    """Map security-sensitive and expensive POST endpoints to (scope, limit, window_seconds)."""
     if method != "POST":
         return None
+    auth_rules = {
+        "/api/auth/login": ("auth_login", settings.auth_login_rate_limit_per_minute, 60),
+        "/api/auth/signup": ("auth_signup", settings.auth_signup_rate_limit_per_hour, 3600),
+        "/api/auth/forgot-password": (
+            "auth_forgot_password",
+            settings.auth_forgot_password_rate_limit_per_hour,
+            3600,
+        ),
+        "/api/auth/reset-password": (
+            "auth_reset_password",
+            settings.auth_reset_password_rate_limit_per_hour,
+            3600,
+        ),
+    }
+    if path in auth_rules:
+        return auth_rules[path]
     if path in (
         "/api/ingest",
         "/api/ingest/upload",
@@ -138,6 +154,8 @@ def _rate_limit_rule(method: str, path: str) -> tuple[str, int, int] | None:
         return ("ingest", settings.ingest_rate_limit_per_hour, 3600)
     if path == "/api/chat":
         return ("chat", settings.chat_rate_limit_per_minute, 60)
+    if path.startswith("/api/repos/") and path.endswith("/claim"):
+        return ("repo_claim", settings.analysis_rate_limit_per_minute, 60)
     if path in ("/api/analyze/review", "/api/analyze/impact", "/api/eval/run"):
         return ("analysis", settings.analysis_rate_limit_per_minute, 60)
     return None

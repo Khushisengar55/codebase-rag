@@ -686,17 +686,27 @@ def index_repository_files(
     persist_batch_size: int = DEFAULT_INDEX_PERSIST_BATCH_SIZE,
     precomputed_chunks: Sequence[CodeChunk] | None = None,
     progress_callback: Callable[[str, int, int, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[int, list[CodeChunk]]:
     """Convert ingested files to chunks, generate embeddings, and persist in ChromaDB.
 
     Processes unindexed chunks in incremental batches to support large repositories
     and safe resume after interruption without re-embedding already indexed chunks.
-    Accepts optional *precomputed_chunks* to avoid duplicate AST parsing and an
-    optional *progress_callback(stage, processed_chunks, total_chunks, indexed_chunks)*.
+    Accepts optional *precomputed_chunks* to avoid duplicate AST parsing, an
+    optional *progress_callback(stage, processed_chunks, total_chunks, indexed_chunks)*,
+    and an optional *cancel_check* callback to interrupt long CPU embedding loops cleanly.
     Returns (num_chunks_indexed, chunks).
     """
     if not processed_files and not precomputed_chunks:
         return 0, []
+
+    def _raise_if_cancelled() -> None:
+        if cancel_check and cancel_check():
+            from app.services.ingestor import IngestionCancelledError
+
+            raise IngestionCancelledError("Ingestion job cancelled by user.")
+
+    _raise_if_cancelled()
 
     # 1. Reuse precomputed chunks if provided, otherwise chunk files once
     chunks = (
@@ -706,6 +716,8 @@ def index_repository_files(
     )
     if not chunks:
         return 0, []
+
+    _raise_if_cancelled()
 
     vstore = vector_store or get_vector_store(collection_name=settings.active_collection_name)
     emb_svc = embedding_service or get_embedding_provider()
@@ -738,21 +750,36 @@ def index_repository_files(
 
     # 3. Embed and persist incrementally in bounded batches
     effective_persist_batch = max(1, persist_batch_size)
+    embed_sub_batch = max(1, min(effective_persist_batch, int(settings.local_embedding_batch_size or 16)))
     processed_so_far = already_indexed
     indexed_so_far = already_indexed
 
     for start_idx in range(0, total_to_embed, effective_persist_batch):
+        _raise_if_cancelled()
         batch_chunks = chunks_to_embed[start_idx : start_idx + effective_persist_batch]
 
         if progress_callback:
             progress_callback("embedding", processed_so_far, total_chunks, indexed_so_far)
 
-        batch_embeddings = emb_svc.embed_chunks(batch_chunks)
-        processed_so_far += len(batch_chunks)
+        if cancel_check is not None and len(batch_chunks) > embed_sub_batch:
+            batch_embeddings: list[list[float]] = []
+            for emb_offset in range(0, len(batch_chunks), embed_sub_batch):
+                _raise_if_cancelled()
+                sub_chunks = batch_chunks[emb_offset : emb_offset + embed_sub_batch]
+                batch_embeddings.extend(emb_svc.embed_chunks(sub_chunks))
+                _raise_if_cancelled()
+                processed_so_far += len(sub_chunks)
+                if progress_callback and (emb_offset + len(sub_chunks)) < len(batch_chunks):
+                    progress_callback("embedding", processed_so_far, total_chunks, indexed_so_far)
+        else:
+            batch_embeddings = emb_svc.embed_chunks(batch_chunks)
+            _raise_if_cancelled()
+            processed_so_far += len(batch_chunks)
 
         if progress_callback:
             progress_callback("indexing", processed_so_far, total_chunks, indexed_so_far)
 
+        _raise_if_cancelled()
         vstore.upsert_chunks(batch_chunks, batch_embeddings)
         indexed_so_far += len(batch_chunks)
 
@@ -767,6 +794,7 @@ def index_repository_files(
         )
         if progress_callback:
             progress_callback("indexing", processed_so_far, total_chunks, indexed_so_far)
+        _raise_if_cancelled()
 
     invalidate_bm25_cache(repo_id, getattr(vstore, "collection_name", None))
     total_in_repo = vstore.count(repo_id=repo_id)

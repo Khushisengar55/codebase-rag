@@ -154,7 +154,8 @@ def test_top_files_ranking_and_repo_isolation():
     assert all(f.file_path != "secret.py" for f in res.top_files)
 
 
-def test_analytics_api_endpoint(monkeypatch):
+def test_analytics_api_endpoint(monkeypatch, create_test_user):
+    _, _, headers = create_test_user(owned_repos=["api_repo"])
     store = _FakeVectorStore({
         "api_repo": [
             _make_chunk("a1", "api_repo", "src/app.py", "Python", "function", "run", 1, 25),
@@ -166,7 +167,7 @@ def test_analytics_api_endpoint(monkeypatch):
     )
 
     client = TestClient(app)
-    resp = client.get("/api/repos/api_repo/analytics")
+    resp = client.get("/api/repos/api_repo/analytics", headers=headers)
     assert resp.status_code == 200
     data = resp.json()
     assert data["repository_id"] == "api_repo"

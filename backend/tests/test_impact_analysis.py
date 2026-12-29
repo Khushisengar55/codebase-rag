@@ -146,7 +146,8 @@ def test_unknown_file_empty_repo_and_isolation():
     assert res_empty.impact_level == "low"
 
 
-def test_impact_api_endpoint_and_validation(monkeypatch):
+def test_impact_api_endpoint_and_validation(monkeypatch, create_test_user):
+    _, _, headers = create_test_user(owned_repos=["api_imp"])
     store = _FakeVectorStore({
         "api_imp": [
             _chunk("1", "api_imp", "core.py", "Python", "def calc(): return 1\n", "calc", "function"),
@@ -162,6 +163,7 @@ def test_impact_api_endpoint_and_validation(monkeypatch):
     resp = client.post(
         "/api/analyze/impact",
         json={"repo_id": "api_imp", "changed_files": ["core.py"]},
+        headers=headers,
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -170,12 +172,14 @@ def test_impact_api_endpoint_and_validation(monkeypatch):
     assert data["directly_affected_files"][0]["file_path"] == "main.py"
 
     # Empty changed_files rejected with 422
-    bad_resp = client.post("/api/analyze/impact", json={"repo_id": "api_imp", "changed_files": []})
+    bad_resp = client.post("/api/analyze/impact", json={"repo_id": "api_imp", "changed_files": []}, headers=headers)
     assert bad_resp.status_code == 422
 
 
-def test_impact_api_uses_cached_embedding_provider(monkeypatch):
+def test_impact_api_uses_cached_embedding_provider(monkeypatch, create_test_user):
     """Verify /api/analyze/impact reuses cached embedding service for semantic references when warm."""
+    _, _, headers = create_test_user(owned_repos=["cached_imp"])
+
     class DummyEmb:
         def embed_query(self, q: str) -> list[float]:
             return [0.2, 0.3]
@@ -193,6 +197,7 @@ def test_impact_api_uses_cached_embedding_provider(monkeypatch):
     resp = client.post(
         "/api/analyze/impact",
         json={"repo_id": "cached_imp", "changed_files": ["core.py"]},
+        headers=headers,
     )
     assert resp.status_code == 200
     assert "notes.py" in resp.json()["potential_semantic_references"]

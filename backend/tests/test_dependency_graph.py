@@ -162,7 +162,8 @@ def test_empty_repo_and_isolation():
     assert g1.summary.external_dependencies == 1
 
 
-def test_graph_api_endpoint(monkeypatch):
+def test_graph_api_endpoint(monkeypatch, create_test_user):
+    _, _, headers = create_test_user(owned_repos=["api_graph"])
     store = _FakeVectorStore({
         "api_graph": [
             _chunk("a1", "api_graph", "main.py", "Python", "import helper\n"),
@@ -175,7 +176,7 @@ def test_graph_api_endpoint(monkeypatch):
     )
 
     client = TestClient(app)
-    resp = client.get("/api/repos/api_graph/graph")
+    resp = client.get("/api/repos/api_graph/graph", headers=headers)
     assert resp.status_code == 200
     data = resp.json()
     assert data["repository_id"] == "api_graph"

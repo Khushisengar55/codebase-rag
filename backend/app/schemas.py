@@ -127,6 +127,36 @@ class AuthTokenResponse(BaseModel):
     user: UserResponse
 
 
+class LegacyRepoClaimRequest(BaseModel):
+    """Optional metadata overrides when claiming an unowned legacy ChromaDB repository."""
+
+    display_name: str | None = Field(
+        default=None,
+        max_length=200,
+        description="Optional friendly repository display name.",
+    )
+    repo_url: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Optional repository URL label.",
+    )
+
+
+class LegacyRepoClaimResponse(BaseModel):
+    """Ownership and verified ChromaDB metadata returned after claiming a legacy repository."""
+
+    repo_id: str
+    repo_url: str
+    source_mode: str
+    display_name: str
+    files_processed: int = 0
+    total_chunks: int = 0
+    indexed_chunks: int = 0
+    language_counts: dict[str, int] = Field(default_factory=dict)
+    indexing_status: str = "completed"
+    claimed_at: str
+
+
 # ---------------------------------------------------------------------------
 # Ingestion schemas
 # ---------------------------------------------------------------------------
@@ -170,7 +200,7 @@ class IngestionStatusResponse(BaseModel):
     repo_url: str = Field(..., description="The repository URL being ingested.")
     current_stage: str = Field(
         "queued",
-        description="Current stage: queued | cloning | scanning | parsing | embedding | indexing | summarizing | completed | failed.",
+        description="Current stage: queued | cloning | scanning | parsing | embedding | indexing | summarizing | cancelling | cancelled | completed | failed.",
     )
     status: str = Field(
         "queued",
@@ -201,7 +231,11 @@ class UploadSessionResponse(BaseModel):
 
     session_id: str
     folder_name: str
+    repo_id: str | None = None
     status: Literal["open", "finalized", "cancelled", "failed"] = "open"
+    recoverable: bool = True
+    recovery_status: Literal["recoverable", "non_recoverable"] = "recoverable"
+    error_message: str | None = None
     expected_total_files: int
     expected_total_bytes: int
     uploaded_files_count: int = 0
@@ -315,6 +349,10 @@ class ChatRequest(BaseModel):
         None,
         description="Retrieval mode: 'hybrid' (BM25 + dense RRF) or 'semantic' (dense vector only).",
     )
+    session_id: str | None = Field(
+        None,
+        description="Optional persistent chat session ID to append this conversation turn.",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -332,6 +370,7 @@ class ChatResponse(BaseModel):
     retrieval_passes: int = Field(1, description="Number of controlled retrieval passes executed.")
     context_tokens_used: int = Field(0, description="Approximate token count packed into model context.")
     repo_id: str = Field(..., description="Target repository ID.")
+    session_id: str | None = Field(None, description="Persisted PostgreSQL chat session ID when saved.")
 
 
 # ---------------------------------------------------------------------------
@@ -743,3 +782,130 @@ class CodeReviewResponse(BaseModel):
     insufficient_evidence: bool = False
     limitations: list[str] = Field(default_factory=list)
     execution_metadata: dict[str, str | int | float] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Saved Projects & Persistent Chat History schemas
+# ---------------------------------------------------------------------------
+
+
+class SavedProjectItem(BaseModel):
+    """Persistent user-owned repository project record."""
+
+    id: str
+    repo_id: str
+    repo_url: str
+    source_mode: str = "github"
+    display_name: str = ""
+    total_files_discovered: int = 0
+    supported_files: int = 0
+    ignored_files: int = 0
+    files_processed: int = 0
+    total_chunks: int = 0
+    indexed_chunks: int = 0
+    language_counts: dict[str, int] = Field(default_factory=dict)
+    indexing_status: str = "pending"
+    chat_sessions_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class SavedProjectListResponse(BaseModel):
+    """Response body for GET /api/projects."""
+
+    projects: list[SavedProjectItem] = Field(default_factory=list)
+    total: int = 0
+
+
+class ProjectDeleteResponse(BaseModel):
+    """Response body for DELETE /api/projects/{repo_id}."""
+
+    deleted: bool
+    repo_id: str
+    deleted_vectors: int = 0
+    deleted_chat_sessions: int = 0
+    message: str
+
+
+class ChatSessionCreateRequest(BaseModel):
+    """Request body for POST /api/repos/{repo_id}/chat/sessions."""
+
+    title: str | None = Field(
+        None,
+        max_length=255,
+        description="Optional conversation title (defaults to 'New Conversation').",
+    )
+
+    @field_validator("title")
+    @classmethod
+    def _clean_optional_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class ChatSessionRenameRequest(BaseModel):
+    """Request body for PATCH /api/chat/sessions/{session_id}."""
+
+    title: str = Field(..., min_length=1, max_length=255, description="Updated conversation title.")
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Session title cannot be empty.")
+        return cleaned
+
+
+class ChatSessionItem(BaseModel):
+    """Summary item for a persistent user chat session."""
+
+    id: str
+    repo_id: str
+    title: str
+    message_count: int = 0
+    last_message_preview: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class ChatSessionListResponse(BaseModel):
+    """Response body for GET /api/repos/{repo_id}/chat/sessions."""
+
+    sessions: list[ChatSessionItem] = Field(default_factory=list)
+    total: int = 0
+
+
+class ChatMessageItem(BaseModel):
+    """Persistent message turn belonging to a chat session."""
+
+    id: str
+    session_id: str
+    role: Literal["user", "assistant"]
+    content: str
+    citations: list[Citation] = Field(default_factory=list)
+    search_mode: Literal["hybrid", "semantic"] | None = None
+    retrieved_chunks_count: int | None = None
+    distinct_files_count: int | None = None
+    retrieval_passes: int | None = None
+    evidence_scope: Literal["project_level", "partial", "insufficient"] | None = None
+    query_intent: str | None = None
+    is_error: bool = False
+    created_at: str
+
+
+class ChatSessionDetailResponse(BaseModel):
+    """Response body for GET /api/chat/sessions/{session_id}."""
+
+    session: ChatSessionItem
+    messages: list[ChatMessageItem] = Field(default_factory=list)
+
+
+class ChatSessionDeleteResponse(BaseModel):
+    """Response body for DELETE /api/chat/sessions/{session_id}."""
+
+    deleted: bool
+    session_id: str
+

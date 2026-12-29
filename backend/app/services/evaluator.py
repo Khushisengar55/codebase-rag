@@ -54,12 +54,14 @@ def record_query_telemetry(
     retrieval_latency_ms: float,
     total_latency_ms: float,
     telemetry_path: str | Path | None = None,
+    user_id: str | None = None,
 ) -> None:
     """Append a lightweight telemetry record to JSONL without storing secrets or source code."""
     if telemetry_path is None and os.getenv("PYTEST_CURRENT_TEST"):
         return
 
     path = get_telemetry_path(telemetry_path)
+    clean_user_id = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
     retrieved_count = len(retrieved_chunks)
     citation_coverage = (
         round(min(1.0, citations_count / retrieved_count), 4)
@@ -69,6 +71,7 @@ def record_query_telemetry(
 
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "user_id": clean_user_id,
         "repo_id": repo_id,
         "search_mode": search_mode,
         "top_k": top_k,
@@ -92,10 +95,16 @@ def load_telemetry_metrics(
     repo_id: str | None = None,
     telemetry_path: str | Path | None = None,
     recent_limit: int = 20,
+    user_id: str | None = None,
+    allowed_repo_ids: set[str] | frozenset[str] | None = None,
 ) -> EvalTelemetryMetricsResponse:
-    """Aggregate runtime telemetry metrics, optionally filtered by repo_id."""
+    """Aggregate runtime telemetry metrics, scoped by repo_id and/or user ownership."""
     clean_repo_id = repo_id.strip() if repo_id and repo_id.strip() else None
+    clean_user_id = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
     path = get_telemetry_path(telemetry_path)
+
+    if allowed_repo_ids is not None and not allowed_repo_ids:
+        return EvalTelemetryMetricsResponse(repository_id=clean_repo_id)
 
     if not path.exists():
         return EvalTelemetryMetricsResponse(repository_id=clean_repo_id)
@@ -111,9 +120,16 @@ def load_telemetry_metrics(
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if clean_repo_id is not None and rec.get("repo_id") != clean_repo_id:
+                rec_repo = rec.get("repo_id")
+                if clean_repo_id is not None and rec_repo != clean_repo_id:
                     continue
-                records.append(rec)
+                if allowed_repo_ids is not None and rec_repo not in allowed_repo_ids:
+                    continue
+                if clean_user_id is not None:
+                    rec_uid = rec.get("user_id")
+                    if isinstance(rec_uid, str) and rec_uid.strip() and rec_uid.strip() != clean_user_id:
+                        continue
+                records.append({k: v for k, v in rec.items() if k != "user_id"})
 
     total = len(records)
     if total == 0:
@@ -150,6 +166,7 @@ def run_retrieval_evaluation(
     search_mode: str = "hybrid",
     embedding_service: BaseEmbeddingProvider | None = None,
     vector_store: ChromaVectorStore | None = None,
+    user_id: str | None = None,
 ) -> EvalRunResponse:
     """Evaluate retrieval quality (Precision@K, Recall@K, MRR) on a labeled dataset."""
     clean_repo_id = (repo_id or "").strip()
@@ -157,6 +174,21 @@ def run_retrieval_evaluation(
         raise ValueError("repo_id is required and cannot be empty.")
     if top_k <= 0:
         raise ValueError("top_k must be greater than 0.")
+
+    if user_id is not None:
+        from app.services.auth import require_repo_access
+
+        verified_repos: set[str] = set()
+        require_repo_access(clean_repo_id, user_id)
+        verified_repos.add(clean_repo_id)
+        for item in dataset:
+            if item.repo_id is not None and item.repo_id != "":
+                item_repo = item.repo_id.strip()
+                if not item_repo:
+                    raise ValueError("Target repo_id cannot be empty.")
+                if item_repo not in verified_repos:
+                    require_repo_access(item_repo, user_id)
+                    verified_repos.add(item_repo)
 
     limitations: list[str] = [
         "Precision@K, Recall@K, and MRR are only computed on examples that provide ground-truth relevant_files or relevant_chunk_ids.",

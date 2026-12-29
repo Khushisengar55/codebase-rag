@@ -6,14 +6,16 @@ from dataclasses import replace
 from pathlib import Path
 import shutil
 import threading
+import time
 from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 import pytest
 
-from app.config import settings
+from app import config as app_config
+from app import security as app_security
 from app.main import app
-from app.security import SlidingWindowRateLimiter, get_rate_limiter
+from app.security import SlidingWindowRateLimiter, get_rate_limiter, validate_api_token
 from app.services import ingestor as ing_mod
 
 
@@ -41,7 +43,7 @@ def test_sliding_window_rate_limiter_bounds_and_reset():
 def test_middleware_enforces_request_body_size_limit(monkeypatch):
     monkeypatch.setattr(
         "app.security.settings",
-        replace(settings, max_request_body_bytes=1024, rate_limit_enabled=False, api_access_token=""),
+        replace(app_security.settings, max_request_body_bytes=1024, rate_limit_enabled=False, api_access_token=""),
     )
 
     client = TestClient(app)
@@ -54,14 +56,15 @@ def test_middleware_enforces_request_body_size_limit(monkeypatch):
     assert "exceeds maximum allowed size" in resp.json()["detail"]
 
 
-def test_middleware_per_ip_rate_limiting_and_cors_headers(monkeypatch):
+def test_middleware_per_ip_rate_limiting_and_cors_headers(monkeypatch, create_test_user):
+    _, _, auth_headers = create_test_user(owned_repos=["r1"])
     limiter = get_rate_limiter()
     limiter.reset()
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(
         "app.security.settings",
         replace(
-            settings,
+            app_security.settings,
             rate_limit_enabled=True,
             chat_rate_limit_per_minute=2,
             ingest_rate_limit_per_hour=1,
@@ -81,7 +84,11 @@ def test_middleware_per_ip_rate_limiting_and_cors_headers(monkeypatch):
     monkeypatch.setattr("app.routers.chat.get_rag_service", lambda: fake_rag)
 
     client = TestClient(app)
-    headers = {"X-Forwarded-For": "203.0.113.10", "Origin": "http://localhost:5174"}
+    headers = {
+        "X-Forwarded-For": "203.0.113.10",
+        "Origin": "http://localhost:5174",
+        **auth_headers,
+    }
 
     assert client.post("/api/chat", json={"repo_id": "r1", "question": "hi 1"}, headers=headers).status_code == 200
     assert client.post("/api/chat", json={"repo_id": "r1", "question": "hi 2"}, headers=headers).status_code == 200
@@ -97,13 +104,14 @@ def test_middleware_per_ip_rate_limiting_and_cors_headers(monkeypatch):
     limiter.reset()
 
 
-def test_middleware_optional_api_access_token_guard(monkeypatch):
+def test_middleware_optional_api_access_token_guard(monkeypatch, create_test_user):
+    _, user_jwt, _ = create_test_user()
     monkeypatch.setattr(
         "app.security.settings",
-        replace(settings, api_access_token="top_secret_operator_token", rate_limit_enabled=False),
+        replace(app_security.settings, api_access_token="top_secret_operator_token", rate_limit_enabled=False),
     )
-    monkeypatch.setattr("app.routers.ingest.load_telemetry_metrics", lambda repo_id=None: {
-        "repository_id": repo_id,
+    monkeypatch.setattr("app.routers.ingest.load_telemetry_metrics", lambda **kw: {
+        "repository_id": kw.get("repo_id"),
         "total_queries": 0,
         "avg_retrieval_latency_ms": 0.0,
         "avg_total_latency_ms": 0.0,
@@ -117,15 +125,27 @@ def test_middleware_optional_api_access_token_guard(monkeypatch):
     client = TestClient(app)
     # /health stays open for Railway probes
     assert client.get("/health").status_code == 200
-    # Missing or wrong token returns 401
+    # Missing or wrong operator token returns 401
     assert client.get("/api/eval/metrics").status_code == 401
     assert client.get("/api/eval/metrics", headers={"X-API-Key": "wrong"}).status_code == 401
-    # Valid X-API-Key or Bearer token succeeds
-    assert client.get("/api/eval/metrics", headers={"X-API-Key": "top_secret_operator_token"}).status_code == 200
+    # Operator X-API-Key alone cannot bypass per-user JWT on protected workspace routes
+    assert client.get("/api/eval/metrics", headers={"X-API-Key": "top_secret_operator_token"}).status_code == 401
     assert (
         client.get("/api/eval/metrics", headers={"Authorization": "Bearer top_secret_operator_token"}).status_code
+        == 401
+    )
+    # Valid X-API-Key + valid user JWT succeeds
+    assert (
+        client.get(
+            "/api/eval/metrics",
+            headers={
+                "X-API-Key": "top_secret_operator_token",
+                "Authorization": f"Bearer {user_jwt}",
+            },
+        ).status_code
         == 200
     )
+    assert validate_api_token([(b"authorization", b"Bearer top_secret_operator_token")], "top_secret_operator_token") is True
 
 
 def test_ingest_repo_enforces_disk_files_and_chunk_limits(tmp_path: Path, monkeypatch):
@@ -172,44 +192,54 @@ def test_ingest_repo_enforces_disk_files_and_chunk_limits(tmp_path: Path, monkey
     assert "chunks" in (s_chunks.error or "")
 
 
-def test_ingest_queue_capacity_returns_429(monkeypatch):
+def test_ingest_queue_capacity_returns_429(monkeypatch, create_test_user):
+    _, _, headers = create_test_user()
     gate = threading.Event()
     monkeypatch.setattr(
         ing_mod,
         "clone_repository",
         lambda url, target_dir: (gate.wait(timeout=2.0), (_ for _ in ()).throw(RuntimeError("cancelled")))[1],
     )
-    monkeypatch.setattr("app.config.settings", replace(settings, max_queued_ingestion_jobs=1))
+    monkeypatch.setattr("app.config.settings", replace(app_config.settings, max_queued_ingestion_jobs=1))
 
     client = TestClient(app)
+    repo_id = None
     try:
-        r1 = client.post("/api/ingest", json={"repo_url": "https://github.com/test/cap_one.git"})
+        r1 = client.post("/api/ingest", json={"repo_url": "https://github.com/test/cap_one.git"}, headers=headers)
         assert r1.status_code == 200
+        repo_id = r1.json()["repo_id"]
 
-        r2 = client.post("/api/ingest", json={"repo_url": "https://github.com/test/cap_two.git"})
+        r2 = client.post("/api/ingest", json={"repo_url": "https://github.com/test/cap_two.git"}, headers=headers)
         assert r2.status_code == 429
         assert "queue is currently full" in r2.json()["detail"].lower()
     finally:
         gate.set()
+        if repo_id:
+            for _ in range(80):
+                st = ing_mod.get_ingestion_status(repo_id)
+                if st is not None and st.status in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
 
 
-def test_ingest_router_sanitizes_unexpected_500_errors(monkeypatch):
+def test_ingest_router_sanitizes_unexpected_500_errors(monkeypatch, create_test_user):
+    _, _, headers = create_test_user(owned_repos=["demo"])
     secret_err = RuntimeError("/secret/local/path failure with api_key=gsk_SecretLeakToken1234567890")
-    monkeypatch.setattr("app.routers.ingest.schedule_ingestion", lambda url, auto_index=True: (_ for _ in ()).throw(secret_err))
+    monkeypatch.setattr("app.routers.ingest.schedule_ingestion", lambda url, auto_index=True, **kw: (_ for _ in ()).throw(secret_err))
     monkeypatch.setattr("app.routers.ingest.compute_repository_analytics", lambda repo_id: (_ for _ in ()).throw(secret_err))
     monkeypatch.setattr("app.routers.ingest.build_dependency_graph", lambda repo_id: (_ for _ in ()).throw(secret_err))
     monkeypatch.setattr("app.routers.ingest.analyze_change_impact", lambda **kw: (_ for _ in ()).throw(secret_err))
-    monkeypatch.setattr("app.routers.ingest.load_telemetry_metrics", lambda repo_id=None: (_ for _ in ()).throw(secret_err))
+    monkeypatch.setattr("app.routers.ingest.load_telemetry_metrics", lambda **kw: (_ for _ in ()).throw(secret_err))
     monkeypatch.setattr("app.routers.ingest.run_retrieval_evaluation", lambda **kw: (_ for _ in ()).throw(secret_err))
 
     client = TestClient(app)
     responses = [
-        client.post("/api/ingest", json={"repo_url": "https://github.com/test/ok.git"}),
-        client.get("/api/repos/demo/analytics"),
-        client.get("/api/repos/demo/graph"),
-        client.post("/api/analyze/impact", json={"repo_id": "demo", "changed_files": ["a.py"]}),
-        client.get("/api/eval/metrics"),
-        client.post("/api/eval/run", json={"repo_id": "demo", "dataset": [{"query": "q"}]}),
+        client.post("/api/ingest", json={"repo_url": "https://github.com/test/ok.git"}, headers=headers),
+        client.get("/api/repos/demo/analytics", headers=headers),
+        client.get("/api/repos/demo/graph", headers=headers),
+        client.post("/api/analyze/impact", json={"repo_id": "demo", "changed_files": ["a.py"]}, headers=headers),
+        client.get("/api/eval/metrics", headers=headers),
+        client.post("/api/eval/run", json={"repo_id": "demo", "dataset": [{"query": "q"}]}, headers=headers),
     ]
     for resp in responses:
         assert resp.status_code == 500
@@ -219,13 +249,14 @@ def test_ingest_router_sanitizes_unexpected_500_errors(monkeypatch):
         assert "Please try again later" in detail
 
 
-def test_middleware_separates_json_and_upload_body_size_limits(tmp_path: Path, monkeypatch):
+def test_middleware_separates_json_and_upload_body_size_limits(tmp_path: Path, monkeypatch, create_test_user):
     from app.schemas import IngestionSummary
 
+    _, _, headers = create_test_user()
     monkeypatch.setattr(
         "app.security.settings",
         replace(
-            settings,
+            app_security.settings,
             max_request_body_bytes=1024,
             max_upload_body_bytes=4096,
             rate_limit_enabled=False,
@@ -254,7 +285,7 @@ def test_middleware_separates_json_and_upload_body_size_limits(tmp_path: Path, m
     client = TestClient(app)
 
     # JSON routes continue enforcing max_request_body_bytes (1024 bytes)
-    json_over = client.post("/api/chat", json={"repo_id": "demo", "question": "x" * 1200})
+    json_over = client.post("/api/chat", json={"repo_id": "demo", "question": "x" * 1200}, headers=headers)
     assert json_over.status_code == 413
 
     # Upload route permits payloads larger than 1024 bytes up to max_upload_body_bytes (4096 bytes)
@@ -263,6 +294,7 @@ def test_middleware_separates_json_and_upload_body_size_limits(tmp_path: Path, m
         "/api/ingest/upload",
         files=[("files", ("app.py", medium_content, "text/x-python"))],
         data={"relative_paths": ["app.py"]},
+        headers=headers,
     )
     assert upload_ok.status_code == 200
 
@@ -272,21 +304,23 @@ def test_middleware_separates_json_and_upload_body_size_limits(tmp_path: Path, m
         "/api/ingest/upload",
         files=[("files", ("huge.py", oversized_content, "text/x-python"))],
         data={"relative_paths": ["huge.py"]},
+        headers=headers,
     )
     assert upload_over.status_code == 413
     assert "exceeds maximum allowed size" in upload_over.json()["detail"]
 
 
-def test_middleware_rate_limits_upload_endpoint_under_ingest_rule(tmp_path: Path, monkeypatch):
+def test_middleware_rate_limits_upload_endpoint_under_ingest_rule(tmp_path: Path, monkeypatch, create_test_user):
     from app.schemas import IngestionSummary
 
+    _, _, auth_headers = create_test_user()
     limiter = get_rate_limiter()
     limiter.reset()
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(
         "app.security.settings",
         replace(
-            settings,
+            app_security.settings,
             rate_limit_enabled=True,
             ingest_rate_limit_per_hour=1,
             api_access_token="",
@@ -312,7 +346,7 @@ def test_middleware_rate_limits_upload_endpoint_under_ingest_rule(tmp_path: Path
     )
 
     client = TestClient(app)
-    headers = {"X-Forwarded-For": "203.0.113.55", "Origin": "http://localhost:5174"}
+    headers = {"X-Forwarded-For": "203.0.113.55", "Origin": "http://localhost:5174", **auth_headers}
     try:
         first = client.post(
             "/api/ingest/upload",
@@ -334,7 +368,8 @@ def test_middleware_rate_limits_upload_endpoint_under_ingest_rule(tmp_path: Path
         limiter.reset()
 
 
-def test_upload_router_sanitizes_unexpected_500_errors(tmp_path: Path, monkeypatch):
+def test_upload_router_sanitizes_unexpected_500_errors(tmp_path: Path, monkeypatch, create_test_user):
+    _, _, headers = create_test_user()
     secret_err = RuntimeError("/secret/local/path failure with api_key=gsk_SecretLeakToken1234567890")
     dummy_tmp = tmp_path / "err_staged"
     dummy_repo = dummy_tmp / "repo"
@@ -353,6 +388,7 @@ def test_upload_router_sanitizes_unexpected_500_errors(tmp_path: Path, monkeypat
         "/api/ingest/upload",
         files=[("files", ("a.py", b"x = 1\n", "text/x-python"))],
         data={"relative_paths": ["a.py"]},
+        headers=headers,
     )
     assert resp.status_code == 500
     detail = resp.json()["detail"]
@@ -361,16 +397,17 @@ def test_upload_router_sanitizes_unexpected_500_errors(tmp_path: Path, monkeypat
     assert "Please try again later" in detail
 
 
-def test_middleware_separates_batch_upload_limits_and_ingest_rate_limit(tmp_path: Path, monkeypatch):
+def test_middleware_separates_batch_upload_limits_and_ingest_rate_limit(tmp_path: Path, monkeypatch, create_test_user):
     from app.schemas import IngestionSummary, UploadBatchResponse, UploadSessionResponse
 
+    _, _, auth_headers = create_test_user()
     limiter = get_rate_limiter()
     limiter.reset()
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(
         "app.security.settings",
         replace(
-            settings,
+            app_security.settings,
             max_request_body_bytes=1024,
             upload_batch_max_bytes=4096,
             rate_limit_enabled=True,
@@ -411,7 +448,7 @@ def test_middleware_separates_batch_upload_limits_and_ingest_rate_limit(tmp_path
     )
     monkeypatch.setattr(
         "app.routers.ingest.finalize_upload_session",
-        lambda sid, auto_index=True: IngestionSummary(
+        lambda sid, **kw: IngestionSummary(
             repo_id="batchrepo123",
             repo_url="local://demo",
             status="queued",
@@ -421,7 +458,7 @@ def test_middleware_separates_batch_upload_limits_and_ingest_rate_limit(tmp_path
     )
 
     client = TestClient(app)
-    headers = {"X-Forwarded-For": "198.51.100.77", "Origin": "http://localhost:5174"}
+    headers = {"X-Forwarded-For": "198.51.100.77", "Origin": "http://localhost:5174", **auth_headers}
     try:
         # 1. Create session uses ingest slot 1 of 2
         s_resp = client.post(
@@ -456,5 +493,115 @@ def test_middleware_separates_batch_upload_limits_and_ingest_rate_limit(tmp_path
             headers=headers,
         )
         assert blocked.status_code == 429
+    finally:
+        limiter.reset()
+
+
+def test_middleware_rate_limits_auth_endpoints_per_ip(
+    monkeypatch,
+    isolated_pg_test_db: str,
+    create_test_user,
+):
+    _, user_jwt, auth_headers = create_test_user(email="ratelimit_user@example.com")
+    limiter = get_rate_limiter()
+    limiter.reset()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(
+        "app.security.settings",
+        replace(
+            app_security.settings,
+            rate_limit_enabled=True,
+            auth_login_rate_limit_per_minute=2,
+            auth_signup_rate_limit_per_hour=1,
+            auth_forgot_password_rate_limit_per_hour=1,
+            auth_reset_password_rate_limit_per_hour=1,
+            api_access_token="",
+        ),
+    )
+
+    client = TestClient(app)
+    attacker_headers = {"X-Forwarded-For": "198.51.100.99", "Origin": "http://localhost:5174"}
+    other_ip_headers = {"X-Forwarded-For": "198.51.100.100", "Origin": "http://localhost:5174"}
+
+    try:
+        # 1. POST /api/auth/login rate limit (2/min)
+        for _ in range(2):
+            r = client.post(
+                "/api/auth/login",
+                json={"email": "ratelimit_user@example.com", "password": "WrongPassword!99"},
+                headers=attacker_headers,
+            )
+            assert r.status_code == 401
+        login_blocked = client.post(
+            "/api/auth/login",
+            json={"email": "ratelimit_user@example.com", "password": "WrongPassword!99"},
+            headers=attacker_headers,
+        )
+        assert login_blocked.status_code == 429
+        assert int(login_blocked.headers["retry-after"]) >= 1
+        assert login_blocked.headers.get("access-control-allow-origin") == "http://localhost:5174"
+
+        # GET /api/auth/me and different client IPs remain unaffected by login throttle
+        assert (
+            client.get("/api/auth/me", headers={"X-Forwarded-For": "198.51.100.99", **auth_headers}).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "ratelimit_user@example.com", "password": "StrongPass!123"},
+                headers=other_ip_headers,
+            ).status_code
+            == 200
+        )
+
+        # 2. POST /api/auth/signup rate limit (1/hour)
+        s1 = client.post(
+            "/api/auth/signup",
+            json={"email": "rl_signup1@example.com", "password": "StrongPassword!123", "full_name": "Signup One"},
+            headers=attacker_headers,
+        )
+        assert s1.status_code == 201
+        s2 = client.post(
+            "/api/auth/signup",
+            json={"email": "rl_signup2@example.com", "password": "StrongPassword!123", "full_name": "Signup Two"},
+            headers=attacker_headers,
+        )
+        assert s2.status_code == 429
+        assert int(s2.headers["retry-after"]) >= 1
+        assert s2.headers.get("access-control-allow-origin") == "http://localhost:5174"
+
+        # 3. POST /api/auth/forgot-password rate limit (1/hour)
+        f1 = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "ratelimit_user@example.com"},
+            headers=attacker_headers,
+        )
+        assert f1.status_code == 200
+        f2 = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "ratelimit_user@example.com"},
+            headers=attacker_headers,
+        )
+        assert f2.status_code == 429
+        assert int(f2.headers["retry-after"]) >= 1
+        assert f2.headers.get("access-control-allow-origin") == "http://localhost:5174"
+
+        # 4. POST /api/auth/reset-password rate limit (1/hour)
+        rp1 = client.post(
+            "/api/auth/reset-password",
+            json={"token": "invalid-reset-token-attempt-1", "new_password": "NewStrongPassword!123"},
+            headers=attacker_headers,
+        )
+        assert rp1.status_code == 400
+        rp2 = client.post(
+            "/api/auth/reset-password",
+            json={"token": "invalid-reset-token-attempt-2", "new_password": "NewStrongPassword!123"},
+            headers=attacker_headers,
+        )
+        assert rp2.status_code == 429
+        assert int(rp2.headers["retry-after"]) >= 1
+        assert rp2.headers.get("access-control-allow-origin") == "http://localhost:5174"
+        assert user_jwt
     finally:
         limiter.reset()

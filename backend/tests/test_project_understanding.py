@@ -209,14 +209,15 @@ def test_inventory_hierarchical_summaries_cache_and_invalidation(tmp_path: Path)
     assert empty_after_del.inventory.total_eligible_files == 0
 
 
-def test_overview_endpoint_works_without_llm(tmp_path: Path, monkeypatch):
+def test_overview_endpoint_works_without_llm(tmp_path: Path, monkeypatch, create_test_user):
+    _, _, headers = create_test_user(owned_repos=["ep_repo"])
     clear_project_summary_cache()
     vstore = ChromaVectorStore(persist_dir=tmp_path / "chroma_ep", collection_name="test_ep")
     _seed_fullstack_repo(vstore, "ep_repo")
     monkeypatch.setattr("app.services.project_understanding.get_vector_store", lambda **kw: vstore)
 
     client = TestClient(app)
-    resp = client.get("/api/repos/ep_repo/overview")
+    resp = client.get("/api/repos/ep_repo/overview", headers=headers)
     assert resp.status_code == 200
     body = resp.json()
     assert body["repository_id"] == "ep_repo"

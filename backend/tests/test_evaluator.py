@@ -205,7 +205,8 @@ def test_telemetry_persistence_citation_coverage_and_rag_hook(tmp_path: Path):
     assert metrics_r1_after.insufficient_evidence_rate == 0.5
 
 
-def test_eval_api_endpoints(monkeypatch, tmp_path: Path):
+def test_eval_api_endpoints(monkeypatch, tmp_path: Path, create_test_user):
+    user, _, headers = create_test_user(owned_repos=["api_eval"])
     tpath = tmp_path / "api_telemetry.jsonl"
     record_query_telemetry(
         repo_id="api_eval",
@@ -217,6 +218,7 @@ def test_eval_api_endpoints(monkeypatch, tmp_path: Path):
         retrieval_latency_ms=10.0,
         total_latency_ms=100.0,
         telemetry_path=tpath,
+        user_id=user.id,
     )
     monkeypatch.setattr("app.services.evaluator.get_telemetry_path", lambda p=None: tpath)
 
@@ -228,7 +230,7 @@ def test_eval_api_endpoints(monkeypatch, tmp_path: Path):
 
     client = TestClient(app)
 
-    m_resp = client.get("/api/eval/metrics", params={"repo_id": "api_eval"})
+    m_resp = client.get("/api/eval/metrics", params={"repo_id": "api_eval"}, headers=headers)
     assert m_resp.status_code == 200
     assert m_resp.json()["total_queries"] == 1
     assert m_resp.json()["avg_citation_coverage"] == 1.0
@@ -241,6 +243,7 @@ def test_eval_api_endpoints(monkeypatch, tmp_path: Path):
             "search_mode": "hybrid",
             "dataset": [{"query": "run", "relevant_files": ["app.py"]}],
         },
+        headers=headers,
     )
     assert r_resp.status_code == 200
     rdata = r_resp.json()
@@ -251,5 +254,6 @@ def test_eval_api_endpoints(monkeypatch, tmp_path: Path):
     bad_resp = client.post(
         "/api/eval/run",
         json={"repo_id": "api_eval", "dataset": [{"query": ""}]},
+        headers=headers,
     )
     assert bad_resp.status_code == 422

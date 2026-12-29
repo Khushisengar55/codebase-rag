@@ -405,23 +405,25 @@ def test_ingest_route_registered():
     assert "POST" in ingest_routes[0][1]
 
 
-def test_ingest_endpoint_handler_invalid_url():
+def test_ingest_endpoint_handler_invalid_url(auth_user):
     """Verify ingest_repo raises HTTPException(400) on malformed URL."""
     from fastapi import HTTPException
     from app.routers.ingest import ingest_repo
     from app.schemas import IngestRequest
 
+    user, _, _ = auth_user
     with pytest.raises(HTTPException) as exc_info:
-        ingest_repo(IngestRequest(repo_url="not-a-valid-url"))
+        ingest_repo(IngestRequest(repo_url="not-a-valid-url"), current_user=user)
     assert exc_info.value.status_code == 400
     assert "Invalid GitHub URL" in exc_info.value.detail
 
 
-def test_ingest_endpoint_handler_success(monkeypatch):
+def test_ingest_endpoint_handler_success(monkeypatch, auth_user):
     """Verify ingest_repo returns IngestionSummary on success."""
     from app.routers.ingest import ingest_repo
     from app.schemas import IngestRequest
 
+    user, _, _ = auth_user
     mock_summary = IngestionSummary(
         repo_id="test12345678",
         repo_url="https://github.com/user/repo.git",
@@ -438,7 +440,7 @@ def test_ingest_endpoint_handler_success(monkeypatch):
         lambda url, *args, **kwargs: mock_summary,
     )
 
-    result = ingest_repo(IngestRequest(repo_url="https://github.com/user/repo.git"))
+    result = ingest_repo(IngestRequest(repo_url="https://github.com/user/repo.git"), current_user=user)
     assert result.repo_id == "test12345678"
     assert result.status == "completed"
     assert result.files_processed == 8
