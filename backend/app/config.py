@@ -5,6 +5,7 @@ import json
 import logging
 from pathlib import Path
 import os
+from urllib.parse import urlsplit, urlunsplit
 from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
@@ -108,9 +109,17 @@ class Settings:
     # RAG Evaluation Telemetry
     eval_telemetry_path: str = os.getenv("EVAL_TELEMETRY_PATH", "")
 
-    # Persistent Application Data Directory & SQLite Store (separate from ChromaDB)
+    # Persistent Application Data Directory (model caches, telemetry, fallback local JWT secret)
     app_data_dir: str = os.getenv("APP_DATA_DIR", "./data")
-    sqlite_db_path: str = os.getenv("SQLITE_DB_PATH", "")
+
+    # PostgreSQL Relational Database Configuration (PostgreSQL ONLY — no SQLite fallback)
+    database_url: str = os.getenv("DATABASE_URL", "")
+    test_database_url: str = os.getenv("TEST_DATABASE_URL", "")
+    db_pool_size: int = int(os.getenv("DB_POOL_SIZE", "5"))
+    db_max_overflow: int = int(os.getenv("DB_MAX_OVERFLOW", "5"))
+    db_pool_timeout: int = int(os.getenv("DB_POOL_TIMEOUT", "30"))
+    db_pool_recycle: int = int(os.getenv("DB_POOL_RECYCLE", "300"))
+    db_connect_timeout: int = int(os.getenv("DB_CONNECT_TIMEOUT", "10"))
 
     # User Authentication & Signed JWT Settings (separate from API_ACCESS_TOKEN)
     auth_secret_key: str = os.getenv("AUTH_SECRET_KEY", "")
@@ -160,12 +169,31 @@ class Settings:
     max_chat_top_k: int = int(os.getenv("MAX_CHAT_TOP_K", "50"))
     chat_context_token_budget: int = int(os.getenv("CHAT_CONTEXT_TOKEN_BUDGET", "6000"))
 
+    # Bounded AI Code Review Budgets (keep every Groq request under provider 413 / TPM limits)
+    review_max_chunks: int = int(os.getenv("REVIEW_MAX_CHUNKS", "12"))
+    review_max_file_chunks: int = int(os.getenv("REVIEW_MAX_FILE_CHUNKS", "24"))
+    review_batch_max_chunks: int = int(os.getenv("REVIEW_BATCH_MAX_CHUNKS", "4"))
+    review_batch_token_budget: int = int(os.getenv("REVIEW_BATCH_TOKEN_BUDGET", "2400"))
+    review_max_prompt_tokens: int = int(os.getenv("REVIEW_MAX_PROMPT_TOKENS", "3400"))
+    review_max_chunk_chars: int = int(os.getenv("REVIEW_MAX_CHUNK_CHARS", "2400"))
+    review_max_batches: int = int(os.getenv("REVIEW_MAX_BATCHES", "6"))
+    review_max_output_tokens: int = int(os.getenv("REVIEW_MAX_OUTPUT_TOKENS", "2800"))
+    review_reasoning_effort: str = os.getenv("REVIEW_REASONING_EFFORT", "low")
+
     rate_limit_enabled: bool = (
         os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
     )
     ingest_rate_limit_per_hour: int = int(os.getenv("INGEST_RATE_LIMIT_PER_HOUR", "10"))
     chat_rate_limit_per_minute: int = int(os.getenv("CHAT_RATE_LIMIT_PER_MINUTE", "20"))
     analysis_rate_limit_per_minute: int = int(os.getenv("ANALYSIS_RATE_LIMIT_PER_MINUTE", "20"))
+    auth_login_rate_limit_per_minute: int = int(os.getenv("AUTH_LOGIN_RATE_LIMIT_PER_MINUTE", "10"))
+    auth_signup_rate_limit_per_hour: int = int(os.getenv("AUTH_SIGNUP_RATE_LIMIT_PER_HOUR", "10"))
+    auth_forgot_password_rate_limit_per_hour: int = int(
+        os.getenv("AUTH_FORGOT_PASSWORD_RATE_LIMIT_PER_HOUR", "5")
+    )
+    auth_reset_password_rate_limit_per_hour: int = int(
+        os.getenv("AUTH_RESET_PASSWORD_RATE_LIMIT_PER_HOUR", "10")
+    )
     trust_proxy_headers: bool = (
         os.getenv("TRUST_PROXY_HEADERS", "true").strip().lower() in ("1", "true", "yes", "on")
     )
@@ -187,13 +215,52 @@ class Settings:
         return bool(self.groq_api_key and self.groq_api_key != "your_groq_api_key_here")
 
     @property
-    def resolved_sqlite_db_path(self) -> Path:
-        """Return the SQLite database file path outside ChromaDB collection directories."""
-        explicit = (self.sqlite_db_path or "").strip()
-        if explicit:
-            return Path(explicit)
-        base_dir = (self.app_data_dir or "./data").strip() or "./data"
-        return Path(base_dir) / "codebase_rag.sqlite3"
+    def resolved_database_url(self) -> str:
+        """Return the normalized PostgreSQL SQLAlchemy URL, failing clearly if missing or invalid."""
+        return normalize_postgres_url(self.database_url, env_name="DATABASE_URL")
+
+    @property
+    def resolved_test_database_url(self) -> str:
+        """Return the normalized isolated PostgreSQL URL for automated tests."""
+        return normalize_postgres_url(self.test_database_url, env_name="TEST_DATABASE_URL")
+
+
+def normalize_postgres_url(raw_url: str | None, *, env_name: str = "DATABASE_URL") -> str:
+    """Validate and normalize a PostgreSQL connection URL to postgresql+psycopg://.
+
+    Never falls back to SQLite; raises ValueError when unset or using another dialect.
+    """
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise ValueError(
+            f"{env_name} is required and must be a PostgreSQL connection URL "
+            "(for example: postgresql://postgres:<password>@127.0.0.1:5432/codebase_rag). "
+            "SQLite fallback is disabled."
+        )
+
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme.startswith("sqlite"):
+        raise ValueError(
+            f"Unsupported database dialect in {env_name}: SQLite is disabled. "
+            "Codebase-RAG requires PostgreSQL."
+        )
+
+    if scheme in ("postgres", "postgresql", "postgresql+psycopg"):
+        normalized = urlunsplit(("postgresql+psycopg", parsed.netloc, parsed.path, parsed.query, parsed.fragment))
+    else:
+        raise ValueError(
+            f"Unsupported database scheme in {env_name} ('{scheme or 'missing'}'). "
+            "Expected a PostgreSQL URL (postgresql://... or postgres://...)."
+        )
+
+    db_name = (parsed.path or "").lstrip("/")
+    if not parsed.hostname or not db_name:
+        raise ValueError(
+            f"Invalid PostgreSQL URL in {env_name}: both hostname and database name are required."
+        )
+
+    return normalized
 
 
 # Singleton instance for easy import across the application

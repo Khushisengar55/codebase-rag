@@ -34,10 +34,16 @@ logger = logging.getLogger(__name__)
 
 
 def sanitize_error_message(error: Exception | str) -> str:
-    """Sanitize error messages to ensure API keys and tokens are never exposed."""
+    """Sanitize error messages to ensure API keys, DB passwords, and tokens are never exposed."""
     msg = str(error)
+    msg = re.sub(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:)([^@\s]+)(@)", r"\1[REDACTED]\3", msg)
     msg = re.sub(r"gsk_[0-9A-Za-z\-_]{20,}", "[REDACTED_API_KEY]", msg)
-    msg = re.sub(r"(key|api_key|token)=[^&\s]+", r"\1=[REDACTED]", msg, flags=re.IGNORECASE)
+    msg = re.sub(
+        r"(password|passwd|pwd|secret|key|api_key|token)=([^&\s]+)",
+        r"\1=[REDACTED]",
+        msg,
+        flags=re.IGNORECASE,
+    )
     return msg
 
 
