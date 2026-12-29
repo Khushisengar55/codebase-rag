@@ -132,10 +132,16 @@ _TECH_CLAIM_SPECS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
 
 
 def sanitize_error_message(error: Exception | str) -> str:
-    """Sanitize error messages to ensure API keys and tokens are never exposed."""
+    """Sanitize error messages to ensure API keys, DB passwords, and tokens are never exposed."""
     msg = str(error)
+    msg = re.sub(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:)([^@\s]+)(@)", r"\1[REDACTED]\3", msg)
     msg = re.sub(r"gsk_[0-9A-Za-z\-_]{20,}", "[REDACTED_API_KEY]", msg)
-    msg = re.sub(r"(key|api_key|token)=[^&\s]+", r"\1=[REDACTED]", msg, flags=re.IGNORECASE)
+    msg = re.sub(
+        r"(password|passwd|pwd|secret|key|api_key|token)=([^&\s]+)",
+        r"\1=[REDACTED]",
+        msg,
+        flags=re.IGNORECASE,
+    )
     return msg
 
 
@@ -182,6 +188,59 @@ def is_timeout_error(error: Exception | str) -> bool:
     )
 
 
+ALLOWED_REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "none", "default")
+
+
+def _supports_reasoning_effort(model: str) -> bool:
+    """Return True for Groq model families supporting the reasoning_effort parameter."""
+    lowered = (model or "").strip().lower()
+    return any(token in lowered for token in ("gpt-oss", "qwen", "deepseek-r1"))
+
+
+def _normalize_reasoning_effort(model: str, effort: str | None) -> str | None:
+    """Normalize reasoning_effort for supported Groq reasoning models safely."""
+    if not effort or not _supports_reasoning_effort(model):
+        return None
+    cleaned = effort.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in ALLOWED_REASONING_EFFORTS:
+        cleaned = "low"
+    if "gpt-oss" in (model or "").strip().lower() and cleaned in ("none", "default"):
+        return "low"
+    return cleaned
+
+
+def _extract_generation_meta(response: Any) -> dict[str, Any]:
+    """Extract completion stop reason and token/reasoning diagnostics from a Groq response."""
+    choices = getattr(response, "choices", None) or []
+    choice = choices[0] if choices else None
+    msg = getattr(choice, "message", None) if choice is not None else None
+    content = (getattr(msg, "content", None) or "") if msg is not None else ""
+    reasoning_text = (getattr(msg, "reasoning", None) or "") if msg is not None else ""
+    finish_reason = getattr(choice, "finish_reason", None) if choice is not None else None
+
+    usage = getattr(response, "usage", None)
+    prompt_tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
+    completion_tokens = getattr(usage, "completion_tokens", None) if usage is not None else None
+    details = getattr(usage, "completion_tokens_details", None) if usage is not None else None
+    reasoning_tokens = getattr(details, "reasoning_tokens", None) if details is not None else None
+
+    reasoning_exhausted = bool(
+        finish_reason == "length" and not content.strip()
+    )
+
+    return {
+        "finish_reason": finish_reason,
+        "content_length": len(content),
+        "reasoning_length": len(reasoning_text),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "reasoning_exhausted": bool(reasoning_exhausted),
+    }
+
+
 def is_permanent_client_error(error: Exception | str) -> bool:
     """Check if exception represents a non-retryable client error (400, 401, 403, 404, etc.)."""
     if is_timeout_error(error):
@@ -208,6 +267,32 @@ def is_permanent_client_error(error: Exception | str) -> bool:
         "no longer available",
     ]
     return any(marker.lower() in err_str.lower() for marker in permanent_markers)
+
+
+class PayloadTooLargeGenerationError(RuntimeError):
+    """Raised when the generation provider rejects a request with HTTP 413 / token limit."""
+
+
+def is_payload_too_large_error(error: Exception | str) -> bool:
+    """Detect HTTP 413 / request-too-large / provider token-limit errors."""
+    code = getattr(error, "code", None) or getattr(error, "status_code", None)
+    if code == 413:
+        return True
+    err_str = str(error).lower()
+    if re.search(
+        r"(?:^|\b(?:http|status(?:\s*code)?|error\s*code)\s*[:=]?\s*)413\b|\b413\s+(?:payload|request)",
+        err_str,
+    ):
+        return True
+    return any(
+        marker in err_str
+        for marker in (
+            "payload too large",
+            "request too large",
+            "request entity too large",
+            "exceeds maximum request size",
+        )
+    )
 
 
 def is_transient_error(error: Exception | str) -> bool:
@@ -609,33 +694,95 @@ class RAGService:
 
         return cleaned_answer, valid_citations
 
+    def _call_generation_once_with_meta(
+        self,
+        client: Any,
+        prompt: str,
+        system_instruction: str | None = None,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Execute one GroqCloud generation call and return content plus token/stop metadata."""
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": system_instruction or SYSTEM_INSTRUCTION},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.1,
+        }
+        if max_tokens is not None and max_tokens > 0:
+            kwargs["max_completion_tokens"] = int(max_tokens)
+        safe_effort = _normalize_reasoning_effort(self._model, reasoning_effort)
+        if safe_effort is not None:
+            kwargs["reasoning_effort"] = safe_effort
+
+        response: Any = None
+        for _ in range(4):
+            try:
+                response = client.chat.completions.create(**kwargs)
+                break
+            except TypeError as exc:
+                err_msg = str(exc)
+                if "reasoning_effort" in kwargs and "reasoning_effort" in err_msg:
+                    kwargs.pop("reasoning_effort", None)
+                    continue
+                if "max_completion_tokens" in kwargs and "max_completion_tokens" in err_msg:
+                    cap = kwargs.pop("max_completion_tokens")
+                    kwargs["max_tokens"] = cap
+                    continue
+                if "max_tokens" in kwargs and "max_tokens" in err_msg:
+                    kwargs.pop("max_tokens", None)
+                    continue
+                raise
+            except Exception as exc:
+                # Gracefully degrade if a caller-selected model rejects reasoning_effort via 400
+                err_lower = str(exc).lower()
+                if "reasoning_effort" in kwargs and "reasoning_effort" in err_lower:
+                    kwargs.pop("reasoning_effort", None)
+                    continue
+                if "max_completion_tokens" in kwargs and "max_completion_tokens" in err_lower:
+                    cap = kwargs.pop("max_completion_tokens")
+                    kwargs["max_tokens"] = cap
+                    continue
+                raise
+
+        meta = _extract_generation_meta(response)
+        choices = getattr(response, "choices", None) or []
+        if choices and getattr(choices[0], "message", None):
+            return (getattr(choices[0].message, "content", "") or ""), meta
+        return "", meta
+
     def _call_generation_once(
         self,
         client: Any,
         prompt: str,
         system_instruction: str | None = None,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> str:
         """Execute a single generation request against GroqCloud."""
-        response = client.chat.completions.create(
-            model=self._model,
-            messages=[
-                {"role": "system", "content": system_instruction or SYSTEM_INSTRUCTION},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.1,
+        text, _ = self._call_generation_once_with_meta(
+            client,
+            prompt,
+            system_instruction=system_instruction,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
         )
-        choices = getattr(response, "choices", None) or []
-        if choices and getattr(choices[0], "message", None):
-            return getattr(choices[0].message, "content", "") or ""
-        return ""
+        return text
 
-    def _generate_with_retry(
+    def _execute_generation_with_retry(
         self,
         client: Any,
         prompt: str,
         system_instruction: str | None = None,
-    ) -> tuple[str, int, float, float]:
-        """Call Groq generation with bounded retries, timeout, and exponential backoff."""
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> tuple[str, int, float, float, dict[str, Any]]:
+        """Call Groq generation with bounded retries, returning text, timings, and response meta."""
         last_exception: Exception | None = None
         total_gen_duration = 0.0
         total_retry_wait_duration = 0.0
@@ -643,15 +790,31 @@ class RAGService:
         for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
             t_call_start = time.perf_counter()
             try:
-                raw_text = self._call_generation_once(
-                    client, prompt, system_instruction=system_instruction
+                raw_text, meta = self._call_generation_once_with_meta(
+                    client,
+                    prompt,
+                    system_instruction=system_instruction,
+                    max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
                 )
                 total_gen_duration += (time.perf_counter() - t_call_start)
-                return raw_text, attempt, total_gen_duration, total_retry_wait_duration
+                return raw_text, attempt, total_gen_duration, total_retry_wait_duration, meta
             except Exception as exc:
                 total_gen_duration += (time.perf_counter() - t_call_start)
                 last_exception = exc
                 sanitized_msg = sanitize_error_message(exc)
+
+                # 0. Do not blindly retry HTTP 413 payload/token-limit rejections on the same prompt
+                if is_payload_too_large_error(exc):
+                    logger.error(
+                        "Groq payload/token limit (413) on attempt %d (model=%s): %s",
+                        attempt,
+                        self._model,
+                        sanitized_msg,
+                    )
+                    raise PayloadTooLargeGenerationError(
+                        f"Groq generation call failed: {sanitized_msg}"
+                    ) from exc
 
                 # 1. Do not retry permanent client errors
                 if is_permanent_client_error(exc):
@@ -763,6 +926,25 @@ class RAGService:
         final_msg = sanitize_error_message(last_exception) if last_exception else "Unknown generation error"
         raise RuntimeError(f"Groq generation call failed: {final_msg}") from last_exception
 
+    def _generate_with_retry(
+        self,
+        client: Any,
+        prompt: str,
+        system_instruction: str | None = None,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> tuple[str, int, float, float]:
+        """Call Groq generation with bounded retries, timeout, and exponential backoff."""
+        raw_text, attempts, gen_s, wait_s, _ = self._execute_generation_with_retry(
+            client,
+            prompt,
+            system_instruction=system_instruction,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+        return raw_text, attempts, gen_s, wait_s
+
     def _retrieve_with_dynamic_context(
         self,
         *,
@@ -847,6 +1029,7 @@ class RAGService:
         question: str,
         top_k: int | None = None,
         search_mode: str | None = None,
+        user_id: str | None = None,
     ) -> ChatResponse:
         """End-to-end grounded RAG question answering with dynamic context and multi-file retrieval."""
         t_total_start = time.perf_counter()
@@ -1031,6 +1214,7 @@ class RAGService:
                 retrieval_latency_ms=(dur_query_embedding + dur_retrieval) * 1000.0,
                 total_latency_ms=dur_total * 1000.0,
                 telemetry_path=self._telemetry_path,
+                user_id=user_id,
             )
         except Exception as exc:
             logger.debug("Non-fatal telemetry recording error: %s", exc)

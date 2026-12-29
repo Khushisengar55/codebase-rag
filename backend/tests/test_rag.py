@@ -587,19 +587,22 @@ class TestRAGService:
 
 class TestChatEndpoint:
 
-    def test_missing_repo_id_raises_http_400(self):
+    def test_missing_repo_id_raises_http_400(self, auth_user):
+        user, _, _ = auth_user
         with pytest.raises(HTTPException) as exc_info:
-            chat_endpoint(ChatRequest(repo_id="", question="Hello"))
+            chat_endpoint(ChatRequest(repo_id="", question="Hello"), current_user=user)
         assert exc_info.value.status_code == 400
         assert "repo_id is required" in exc_info.value.detail
 
-    def test_empty_question_raises_http_400(self):
+    def test_empty_question_raises_http_400(self, auth_user):
+        user, _, _ = auth_user
         with pytest.raises(HTTPException) as exc_info:
-            chat_endpoint(ChatRequest(repo_id="r1", question="   "))
+            chat_endpoint(ChatRequest(repo_id="r1", question="   "), current_user=user)
         assert exc_info.value.status_code == 400
         assert "question is required" in exc_info.value.detail
 
-    def test_successful_chat_endpoint_response(self, monkeypatch):
+    def test_successful_chat_endpoint_response(self, monkeypatch, create_test_user):
+        user, _, _ = create_test_user(owned_repos=["repo123"])
         mock_rag = MagicMock()
         mock_rag.answer_question.return_value = ChatResponse(
             answer="CORS is set to allow http://localhost:5173 [Source 1].",
@@ -611,13 +614,15 @@ class TestChatEndpoint:
         monkeypatch.setattr("app.routers.chat.get_rag_service", lambda: mock_rag)
 
         req = ChatRequest(repo_id="repo123", question="What is CORS?")
-        res = chat_endpoint(req)
+        res = chat_endpoint(req, current_user=user)
 
         assert res.repo_id == "repo123"
         assert "CORS" in res.answer
         assert res.retrieved_chunks_count == 1
+        assert mock_rag.answer_question.call_args.kwargs.get("user_id") == user.id
 
-    def test_chat_endpoint_graceful_503_error(self, monkeypatch):
+    def test_chat_endpoint_graceful_503_error(self, monkeypatch, create_test_user):
+        user, _, _ = create_test_user(owned_repos=["repo123"])
         mock_rag = MagicMock()
         mock_rag.answer_question.side_effect = RuntimeError(
             "Gemini generation call failed: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'The model is overloaded. Please try again later.', 'status': 'UNAVAILABLE'}}"
@@ -626,14 +631,15 @@ class TestChatEndpoint:
 
         req = ChatRequest(repo_id="repo123", question="What is CORS?")
         with pytest.raises(HTTPException) as exc_info:
-            chat_endpoint(req)
+            chat_endpoint(req, current_user=user)
 
         assert exc_info.value.status_code == 503
         assert "experiencing high demand" in exc_info.value.detail
         assert "503" not in exc_info.value.detail
         assert "{'error'" not in exc_info.value.detail
 
-    def test_chat_endpoint_graceful_504_error(self, monkeypatch):
+    def test_chat_endpoint_graceful_504_error(self, monkeypatch, create_test_user):
+        user, _, _ = create_test_user(owned_repos=["repo123"])
         mock_rag = MagicMock()
         mock_rag.answer_question.side_effect = RuntimeError(
             "Gemini generation call failed: 504 DEADLINE_EXCEEDED. {'error': {'code': 504, 'message': 'Deadline expired before operation could complete.', 'status': 'DEADLINE_EXCEEDED'}}"
@@ -642,7 +648,7 @@ class TestChatEndpoint:
 
         req = ChatRequest(repo_id="repo123", question="What is CORS?")
         with pytest.raises(HTTPException) as exc_info:
-            chat_endpoint(req)
+            chat_endpoint(req, current_user=user)
 
         assert exc_info.value.status_code == 504
         assert "timed out" in exc_info.value.detail or "took too long" in exc_info.value.detail
@@ -650,7 +656,8 @@ class TestChatEndpoint:
         assert "DEADLINE_EXCEEDED" not in exc_info.value.detail
         assert "{'error'" not in exc_info.value.detail
 
-    def test_chat_endpoint_graceful_429_error(self, monkeypatch):
+    def test_chat_endpoint_graceful_429_error(self, monkeypatch, create_test_user):
+        user, _, _ = create_test_user(owned_repos=["repo123"])
         mock_rag = MagicMock()
         mock_rag.answer_question.side_effect = RuntimeError(
             "Gemini generation call failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Quota exceeded', 'status': 'RESOURCE_EXHAUSTED'}}"
@@ -659,12 +666,30 @@ class TestChatEndpoint:
 
         req = ChatRequest(repo_id="repo123", question="What is CORS?")
         with pytest.raises(HTTPException) as exc_info:
-            chat_endpoint(req)
+            chat_endpoint(req, current_user=user)
 
         assert exc_info.value.status_code == 429
         assert "rate limit" in exc_info.value.detail.lower() or "quota" in exc_info.value.detail.lower()
 
-    def test_chat_endpoint_sanitizes_api_key_and_internal_details(self, monkeypatch):
+    def test_chat_endpoint_graceful_413_error(self, monkeypatch, create_test_user):
+        from app.services.rag import PayloadTooLargeGenerationError
+
+        user, _, _ = create_test_user(owned_repos=["repo123"])
+        mock_rag = MagicMock()
+        mock_rag.answer_question.side_effect = PayloadTooLargeGenerationError(
+            "Groq generation call failed: Error code: 413 - {'error': {'message': 'Request too large for model', 'type': 'tokens', 'code': 'rate_limit_exceeded'}}"
+        )
+        monkeypatch.setattr("app.routers.chat.get_rag_service", lambda: mock_rag)
+
+        req = ChatRequest(repo_id="repo123", question="Summarize everything")
+        with pytest.raises(HTTPException) as exc_info:
+            chat_endpoint(req, current_user=user)
+
+        assert exc_info.value.status_code == 413
+        assert "payload" in exc_info.value.detail.lower() or "token" in exc_info.value.detail.lower()
+
+    def test_chat_endpoint_sanitizes_api_key_and_internal_details(self, monkeypatch, create_test_user):
+        user, _, _ = create_test_user(owned_repos=["repo123"])
         mock_rag = MagicMock()
         mock_rag.answer_question.side_effect = RuntimeError(
             "Groq generation call failed: key=gsk_FakeSecretKey1234567890abcd Internal server payload {'stack': 'leak'}"
@@ -673,7 +698,7 @@ class TestChatEndpoint:
 
         req = ChatRequest(repo_id="repo123", question="What is CORS?")
         with pytest.raises(HTTPException) as exc_info:
-            chat_endpoint(req)
+            chat_endpoint(req, current_user=user)
 
         assert exc_info.value.status_code == 500
         assert "gsk_" not in exc_info.value.detail
