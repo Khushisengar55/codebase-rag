@@ -8,8 +8,48 @@ import React, {
 } from 'react';
 import { apiClient, ApiError } from '../api/client';
 import { AuthTokenResponse, LoginPayload, SignupPayload, UserProfile } from '../types';
+import {
+  clearIncompatibleSelectedProject,
+  clearStoredSelectedProject,
+} from '../utils/workspace';
 
 export const AUTH_TOKEN_STORAGE_KEY = 'codebase-rag-auth-token';
+export const ACTIVE_INGEST_STORAGE_KEY = 'codebase-rag-active-ingestion';
+
+export function clearStoredActiveIngestion(): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) {
+      return;
+    }
+    window.sessionStorage.removeItem(ACTIVE_INGEST_STORAGE_KEY);
+  } catch {
+    // Safe fallback when storage is unavailable
+  }
+}
+
+export function clearIncompatibleActiveIngestion(expectedUserId?: string | null): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) {
+      return;
+    }
+    const raw = window.sessionStorage.getItem(ACTIVE_INGEST_STORAGE_KEY);
+    if (!raw) {
+      return;
+    }
+    const cleanExpected = expectedUserId?.trim() || '';
+    if (!cleanExpected) {
+      window.sessionStorage.removeItem(ACTIVE_INGEST_STORAGE_KEY);
+      return;
+    }
+    const parsed = JSON.parse(raw) as { user_id?: unknown };
+    const storedUserId = typeof parsed?.user_id === 'string' ? parsed.user_id.trim() : '';
+    if (!storedUserId || storedUserId !== cleanExpected) {
+      window.sessionStorage.removeItem(ACTIVE_INGEST_STORAGE_KEY);
+    }
+  } catch {
+    clearStoredActiveIngestion();
+  }
+}
 
 export function readStoredAuthToken(): string | null {
   try {
@@ -80,6 +120,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     activeVerifyIdRef.current += 1;
     apiClient.setAuthToken(null);
     writeStoredAuthToken(null);
+    clearStoredActiveIngestion();
+    clearStoredSelectedProject();
     if (!isMountedRef.current) return;
     setToken(null);
     setUser(null);
@@ -91,6 +133,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const applyAuthSuccess = useCallback((authRes: AuthTokenResponse): UserProfile => {
     activeVerifyIdRef.current += 1;
     const nextToken = authRes.access_token.trim();
+    clearIncompatibleActiveIngestion(authRes.user.id);
+    clearIncompatibleSelectedProject(authRes.user.id);
     apiClient.setAuthToken(nextToken);
     writeStoredAuthToken(nextToken);
     if (isMountedRef.current) {

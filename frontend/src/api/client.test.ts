@@ -1,18 +1,40 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiClient, apiClient, normalizeApiBaseUrl } from './client';
+import { ApiClient, apiClient, isAbortError, normalizeApiBaseUrl } from './client';
 import { findCitationForMarker } from '../components/MarkdownRenderer';
-import { formatFileSize, partitionUploadBatches, prepareSelectedFolderFiles } from '../views/AnalyzerView';
+import { mapNavToExplorerFocusSection, shouldScrollToPageTopOnNav } from '../App';
+import { scrollExplorerSectionIntoView } from '../views/ExplorerView';
 import {
+  cancelScheduledIngestionJob,
+  clearPersistedIngestionJob,
+  executeLocalFolderUpload,
+  formatFileSize,
+  handleScheduledIngestionOutcome,
+  partitionUploadBatches,
+  prepareSelectedFolderFiles,
+  readPersistedIngestionJob,
+  savePersistedIngestionJob,
+  type ResumableUploadState,
+} from '../views/AnalyzerView';
+import {
+  executePasswordResetAndInvalidateSession,
   parseAuthRouteFromUrl,
   validateEmailAddress,
   validatePasswordValue,
 } from '../views/AuthView';
 import {
+  ACTIVE_INGEST_STORAGE_KEY,
   AUTH_TOKEN_STORAGE_KEY,
+  clearIncompatibleActiveIngestion,
+  clearStoredActiveIngestion,
   readStoredAuthToken,
   writeStoredAuthToken,
 } from '../context/AuthContext';
-import type { Citation } from '../types';
+import type { Citation, SavedProject } from '../types';
+import {
+  chatSessionMessageToChatMessage,
+  formatSavedProjectLabel,
+  savedProjectToIngestionSummary,
+} from '../utils/workspace';
 
 const fetchMock = vi.fn<
   (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
@@ -95,6 +117,42 @@ describe('ApiClient', () => {
           question: 'Explain this code',
           top_k: 7,
           search_mode: 'hybrid',
+        }),
+      })
+    );
+  });
+
+  it('forwards optional session_id and AbortSignal in sendChatMessage', async () => {
+    const controller = new AbortController();
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        answer: 'Session response',
+        citations: [],
+        retrieved_chunks_count: 1,
+        repo_id: 'repo-123',
+        session_id: 'sess-a',
+      })
+    );
+
+    await apiClient.sendChatMessage(
+      'repo-123',
+      'Explain session state',
+      undefined,
+      'semantic',
+      'sess-a',
+      controller.signal
+    );
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/chat',
+      expect.objectContaining({
+        method: 'POST',
+        signal: controller.signal,
+        body: JSON.stringify({
+          repo_id: 'repo-123',
+          question: 'Explain session state',
+          search_mode: 'semantic',
+          session_id: 'sess-a',
         }),
       })
     );
@@ -616,5 +674,791 @@ describe('Auth route URL parsing, validation, and token storage', () => {
     expect(readStoredAuthToken()).toBe('jwt.abc.def');
     writeStoredAuthToken(null);
     expect(readStoredAuthToken()).toBeNull();
+  });
+
+  it('calls POST /api/repos/{repo_id}/claim with trimmed repo ID and metadata', async () => {
+    const client = new ApiClient();
+    client.setAuthToken('jwt-claim-token');
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        repo_id: 'legacy_01',
+        repo_url: 'legacy://legacy_01',
+        source_mode: 'legacy',
+        display_name: 'Legacy Repo',
+        files_processed: 5,
+        total_chunks: 12,
+        indexed_chunks: 12,
+        language_counts: { Python: 5 },
+        indexing_status: 'completed',
+        claimed_at: '2026-12-28T00:00:00Z',
+      })
+    );
+
+    const res = await client.claimLegacyRepository(' legacy_01 ', {
+      display_name: 'Legacy Repo',
+    });
+    expect(res.repo_id).toBe('legacy_01');
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/repos/legacy_01/claim',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ display_name: 'Legacy Repo', repo_url: null }),
+      })
+    );
+  });
+
+  it('clears persisted active ingestion state on logout and prevents cross-user restoration', () => {
+    const localMap = new Map<string, string>();
+    const sessionMap = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => localMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          localMap.set(k, v);
+        },
+        removeItem: (k: string) => {
+          localMap.delete(k);
+        },
+      },
+      sessionStorage: {
+        getItem: (k: string) => sessionMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          sessionMap.set(k, v);
+        },
+        removeItem: (k: string) => {
+          sessionMap.delete(k);
+        },
+      },
+    });
+
+    // User A starts an ingestion -> saved with user_id = 'user_alice'
+    savePersistedIngestionJob({
+      repo_id: 'repo_alice_1',
+      repo_url: 'https://github.com/org/alice.git',
+      user_id: 'user_alice',
+    });
+    expect(readPersistedIngestionJob('user_alice')).toEqual({
+      repo_id: 'repo_alice_1',
+      repo_url: 'https://github.com/org/alice.git',
+      user_id: 'user_alice',
+    });
+
+    // User B cannot restore User A's job even if logout was bypassed; mismatched entry is purged
+    expect(readPersistedIngestionJob('user_bob')).toBeNull();
+    expect(sessionMap.has(ACTIVE_INGEST_STORAGE_KEY)).toBe(false);
+
+    // Legacy untagged entry without user_id is also rejected & removed when expectedUserId is set
+    savePersistedIngestionJob({
+      repo_id: 'repo_legacy_unowned',
+      repo_url: 'https://github.com/org/unowned.git',
+    });
+    expect(readPersistedIngestionJob('user_bob')).toBeNull();
+    expect(sessionMap.has(ACTIVE_INGEST_STORAGE_KEY)).toBe(false);
+
+    // clearIncompatibleActiveIngestion also purges foreign entries on login switch
+    savePersistedIngestionJob({
+      repo_id: 'repo_alice_2',
+      repo_url: 'https://github.com/org/alice2.git',
+      user_id: 'user_alice',
+    });
+    clearIncompatibleActiveIngestion('user_bob');
+    expect(sessionMap.has(ACTIVE_INGEST_STORAGE_KEY)).toBe(false);
+
+    // Logout removes persisted active ingestion state cleanly
+    savePersistedIngestionJob({
+      repo_id: 'repo_bob_1',
+      repo_url: 'https://github.com/org/bob.git',
+      user_id: 'user_bob',
+    });
+    clearPersistedIngestionJob();
+    expect(sessionMap.has(ACTIVE_INGEST_STORAGE_KEY)).toBe(false);
+    clearStoredActiveIngestion();
+    expect(readPersistedIngestionJob('user_bob')).toBeNull();
+  });
+
+  it('invalidates active auth & ingestion sessions when password reset completes', async () => {
+    const localMap = new Map<string, string>([[AUTH_TOKEN_STORAGE_KEY, 'old-jwt-token']]);
+    const sessionMap = new Map<string, string>([
+      [
+        ACTIVE_INGEST_STORAGE_KEY,
+        JSON.stringify({ repo_id: 'repo_a', repo_url: 'https://github.com/org/a.git', user_id: 'u1' }),
+      ],
+    ]);
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => localMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          localMap.set(k, v);
+        },
+        removeItem: (k: string) => {
+          localMap.delete(k);
+        },
+      },
+      sessionStorage: {
+        getItem: (k: string) => sessionMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          sessionMap.set(k, v);
+        },
+        removeItem: (k: string) => {
+          sessionMap.delete(k);
+        },
+      },
+    });
+
+    const resetCalls: Array<{ token: string; new_password: string }> = [];
+    const notices: Array<string | undefined> = [];
+    let urlCleared = false;
+    let resetCompletedCount = 0;
+    const modes: string[] = [];
+
+    await executePasswordResetAndInvalidateSession({
+      token: '  reset_tok_123  ',
+      newPassword: 'BrandNewPassword!123',
+      resetPasswordFn: async (payload) => {
+        resetCalls.push(payload);
+        return { message: 'Password reset done. Sign in with your new password.' };
+      },
+      invalidateSession: (notice) => {
+        notices.push(notice);
+        writeStoredAuthToken(null);
+        clearStoredActiveIngestion();
+      },
+      clearUrlParams: () => {
+        urlCleared = true;
+      },
+      onResetCompleted: () => {
+        resetCompletedCount += 1;
+      },
+      onModeChange: (nextMode) => {
+        modes.push(nextMode);
+      },
+    });
+
+    expect(resetCalls).toEqual([{ token: 'reset_tok_123', new_password: 'BrandNewPassword!123' }]);
+    expect(urlCleared).toBe(true);
+    expect(notices).toEqual(['Password reset done. Sign in with your new password.']);
+    expect(resetCompletedCount).toBe(1);
+    expect(modes).toEqual(['login']);
+    expect(localMap.has(AUTH_TOKEN_STORAGE_KEY)).toBe(false);
+    expect(sessionMap.has(ACTIVE_INGEST_STORAGE_KEY)).toBe(false);
+  });
+});
+
+describe('Saved Projects & Persistent Chat History (Phase 3)', () => {
+  it('calls saved projects CRUD endpoints accurately', async () => {
+    const client = new ApiClient('');
+    client.setAuthToken('jwt_phase3_tok');
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ projects: [], total: 0 }));
+    await expect(client.listSavedProjects()).resolves.toEqual({ projects: [], total: 0 });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/projects',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({ Authorization: 'Bearer jwt_phase3_tok' }),
+      })
+    );
+
+    const projectPayload = {
+      id: 'proj_1',
+      repo_id: 'repo_demo',
+      repo_url: 'https://github.com/org/demo.git',
+      source_mode: 'github',
+      display_name: 'org/demo',
+      total_files_discovered: 12,
+      supported_files: 10,
+      ignored_files: 2,
+      files_processed: 10,
+      total_chunks: 24,
+      indexed_chunks: 24,
+      language_counts: { Python: 10 },
+      indexing_status: 'completed',
+      chat_sessions_count: 2,
+      created_at: '2026-12-28T00:00:00+00:00',
+      updated_at: '2026-12-28T00:05:00+00:00',
+    };
+    fetchMock.mockResolvedValueOnce(jsonResponse(projectPayload));
+    await expect(client.getSavedProject(' repo_demo ')).resolves.toEqual(projectPayload);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/projects/repo_demo',
+      expect.objectContaining({ method: 'GET' })
+    );
+
+    const deletePayload = {
+      deleted: true,
+      repo_id: 'repo_demo',
+      deleted_vectors: 24,
+      deleted_chat_sessions: 2,
+      message: "Project 'repo_demo' deleted cleanly.",
+    };
+    fetchMock.mockResolvedValueOnce(jsonResponse(deletePayload));
+    await expect(client.deleteSavedProject('repo_demo')).resolves.toEqual(deletePayload);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/projects/repo_demo',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+  });
+
+  it('calls chat session CRUD endpoints and passes optional session_id on sendChatMessage', async () => {
+    const client = new ApiClient('');
+    client.setAuthToken('jwt_chat_tok');
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ sessions: [], total: 0 }));
+    await client.listChatSessions('repo_1');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/repos/repo_1/chat/sessions',
+      expect.objectContaining({ method: 'GET' })
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        id: 'sess_1',
+        repo_id: 'repo_1',
+        title: 'Routing review',
+        message_count: 0,
+        last_message_preview: null,
+        created_at: '2026-12-28T00:00:00Z',
+        updated_at: '2026-12-28T00:00:00Z',
+      })
+    );
+    await client.createChatSession('repo_1', '  Routing review  ');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/repos/repo_1/chat/sessions',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ title: 'Routing review' }),
+      })
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        answer: 'Routed via main.py',
+        citations: [],
+        retrieved_chunks_count: 1,
+        repo_id: 'repo_1',
+        session_id: 'sess_1',
+      })
+    );
+    const chatRes = await client.sendChatMessage('repo_1', 'Where are routes?', 10, 'hybrid', ' sess_1 ');
+    expect(chatRes.session_id).toBe('sess_1');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/chat',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          repo_id: 'repo_1',
+          question: 'Where are routes?',
+          top_k: 10,
+          search_mode: 'hybrid',
+          session_id: 'sess_1',
+        }),
+      })
+    );
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ session: { id: 'sess_1' }, messages: [] }));
+    await client.getChatSession('sess_1');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/chat/sessions/sess_1',
+      expect.objectContaining({ method: 'GET' })
+    );
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: 'sess_1', title: 'Updated' }));
+    await client.renameChatSession('sess_1', '  Updated  ');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/chat/sessions/sess_1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ title: 'Updated' }),
+      })
+    );
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ deleted: true, session_id: 'sess_1' }));
+    await client.deleteChatSession('sess_1');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/chat/sessions/sess_1',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+  });
+
+  it('maps SavedProject and ChatSessionMessage records into active workspace structures', () => {
+    const saved: SavedProject = {
+      id: 'id_1',
+      repo_id: 'repo_map_1',
+      repo_url: 'https://github.com/acme/code-rag.git',
+      source_mode: 'github',
+      display_name: '',
+      total_files_discovered: 20,
+      supported_files: 15,
+      ignored_files: 5,
+      files_processed: 15,
+      total_chunks: 40,
+      indexed_chunks: 40,
+      language_counts: { Python: 10, TypeScript: 5 },
+      indexing_status: 'completed',
+      chat_sessions_count: 3,
+      created_at: '2026-12-28T01:00:00Z',
+      updated_at: '2026-12-28T02:00:00Z',
+    };
+
+    const summary = savedProjectToIngestionSummary(saved);
+    expect(summary.repo_id).toBe('repo_map_1');
+    expect(summary.indexing_status).toBe('completed');
+    expect(summary.indexed_chunks).toBe(40);
+    expect(summary.language_counts).toEqual({ Python: 10, TypeScript: 5 });
+    expect(formatSavedProjectLabel(saved)).toBe('acme/code-rag');
+
+    const restoredMsg = chatSessionMessageToChatMessage({
+      id: 'msg_99',
+      session_id: 'sess_1',
+      role: 'assistant',
+      content: 'Auth logic lives in [Source 1].',
+      citations: [
+        {
+          citation_id: 1,
+          file_path: 'backend/app/services/auth.py',
+          start_line: 1,
+          end_line: 20,
+          symbol_name: 'get_current_user',
+          symbol_type: 'function',
+          chunk_id: 'c1',
+          snippet: 'def get_current_user(): ...',
+        },
+      ],
+      search_mode: 'hybrid',
+      retrieved_chunks_count: 3,
+      distinct_files_count: 2,
+      retrieval_passes: 2,
+      evidence_scope: 'partial',
+      query_intent: 'auth',
+      is_error: false,
+      created_at: '2026-12-28T02:15:00Z',
+    });
+
+    expect(restoredMsg.id).toBe('msg_99');
+    expect(restoredMsg.citations).toHaveLength(1);
+    expect(restoredMsg.retrievedCount).toBe(3);
+    expect(restoredMsg.distinctFilesCount).toBe(2);
+    expect(restoredMsg.retrievalPasses).toBe(2);
+    expect(restoredMsg.evidenceScope).toBe('partial');
+    expect(restoredMsg.queryIntent).toBe('auth');
+    expect(restoredMsg.searchMode).toBe('hybrid');
+  });
+});
+
+describe('Upload Cancellation Race & Explorer Section Navigation Regression Tests', () => {
+  it('propagates AbortError via AbortSignal instead of wrapping as network error in ApiClient', async () => {
+    const client = new ApiClient('');
+    client.setAuthToken('jwt_abort_test');
+    const controller = new AbortController();
+
+    fetchMock.mockImplementationOnce((_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        expect(init?.signal).toBe(controller.signal);
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            const err = new Error('The user aborted a request.');
+            err.name = 'AbortError';
+            reject(err);
+          },
+          { once: true }
+        );
+      });
+    });
+
+    const uploadPromise = client.ingestLocalFolder(
+      [{ file: new File(['print(1)'], 'app.py'), relativePath: 'app.py' }],
+      'demo-app',
+      controller.signal
+    );
+    controller.abort();
+
+    try {
+      await uploadPromise;
+      expect.unreachable('Expected aborted upload promise to reject');
+    } catch (err) {
+      expect(isAbortError(err)).toBe(true);
+    }
+  });
+
+  it('aborts single-request local folder upload and cancels allocated repo_id without polling or persisting', async () => {
+    const controller = new AbortController();
+    let cancelRequested = false;
+    let resolveUpload!: (summary: any) => void;
+
+    const cancelledRepos: string[] = [];
+    const trackedJobs: string[] = [];
+    const syncedRepos: string[] = [];
+    const polledRepos: string[] = [];
+
+    const runPromise = executeLocalFolderUpload({
+      folderName: 'small-proj',
+      items: [{ file: new File(['x = 1'], 'main.py'), relativePath: 'main.py' }],
+      totalBytes: 5,
+      existingResumeState: null,
+      signal: controller.signal,
+      isCancelled: () => cancelRequested,
+      ingestLocalFolder: (_items, _folderName, sig) => {
+        expect(sig).toBe(controller.signal);
+        return new Promise((resolve) => {
+          resolveUpload = resolve;
+        });
+      },
+      createUploadSession: vi.fn(),
+      uploadBatchWithRetry: vi.fn(),
+      finalizeUploadSession: vi.fn(),
+      cancelUploadSession: vi.fn(async () => ({ cancelled: true })),
+      cancelIngestion: async (repoId) => {
+        cancelledRepos.push(repoId);
+        return { cancelled: true };
+      },
+      onResumeStateChange: vi.fn(),
+      onHasResumableChange: vi.fn(),
+      onBatchProgress: vi.fn(),
+      onUploadingDone: vi.fn(),
+      onTrackJob: (repoId) => trackedJobs.push(repoId),
+      onSyncCompleted: (summary) => syncedRepos.push(summary.repo_id),
+      onStartPolling: async (repoId) => {
+        polledRepos.push(repoId);
+      },
+    });
+
+    // User clicks Cancel while POST /api/ingest/upload is still awaiting response
+    cancelRequested = true;
+    controller.abort();
+
+    // Server had just finished allocating repo_id before abort took effect
+    resolveUpload({
+      repo_id: 'repo_single_race',
+      repo_url: 'local://small-proj',
+      total_files_discovered: 1,
+      supported_files: 1,
+      ignored_files: 0,
+      files_processed: 1,
+      language_counts: { Python: 1 },
+      status: 'queued',
+      ingestion_status: 'queued',
+      indexing_status: 'pending',
+      total_chunks: 0,
+      indexed_chunks: 0,
+    });
+
+    const outcome = await runPromise;
+    expect(outcome).toBe('cancelled');
+    expect(cancelledRepos).toEqual(['repo_single_race']);
+    expect(trackedJobs).toEqual([]);
+    expect(syncedRepos).toEqual([]);
+    expect(polledRepos).toEqual([]);
+  });
+
+  it('aborts and prevents polling when user clicks Cancel while batch finalization is awaiting response', async () => {
+    const controller = new AbortController();
+    let cancelRequested = false;
+    let resolveFinalize!: (summary: any) => void;
+
+    const cancelledRepos: string[] = [];
+    const cancelledSessions: string[] = [];
+    const trackedJobs: string[] = [];
+    const polledRepos: string[] = [];
+
+    const batchItem = { file: new File(['print(42)'], 'index.py'), relativePath: 'index.py' };
+    const existingResume: ResumableUploadState = {
+      sessionId: 'up_sess_batch_1',
+      folderKey: 'large-proj:1:9',
+      batches: [[batchItem]],
+      nextBatchIndex: 1, // All batches already uploaded; entering finalizeUploadSession directly
+      uploadedFiles: 1,
+      uploadedBytes: 9,
+      totalFiles: 1,
+      totalBytes: 9,
+    };
+
+    const runPromise = executeLocalFolderUpload({
+      folderName: 'large-proj',
+      items: [batchItem],
+      totalBytes: 9,
+      existingResumeState: existingResume,
+      signal: controller.signal,
+      isCancelled: () => cancelRequested,
+      ingestLocalFolder: vi.fn(),
+      createUploadSession: vi.fn(),
+      uploadBatchWithRetry: vi.fn(),
+      finalizeUploadSession: (sessionId, sig) => {
+        expect(sessionId).toBe('up_sess_batch_1');
+        expect(sig).toBe(controller.signal);
+        return new Promise((resolve) => {
+          resolveFinalize = resolve;
+        });
+      },
+      cancelUploadSession: async (sessionId) => {
+        cancelledSessions.push(sessionId);
+        return { cancelled: true };
+      },
+      cancelIngestion: async (repoId) => {
+        cancelledRepos.push(repoId);
+        return { cancelled: true };
+      },
+      onResumeStateChange: vi.fn(),
+      onHasResumableChange: vi.fn(),
+      onBatchProgress: vi.fn(),
+      onUploadingDone: vi.fn(),
+      onTrackJob: (repoId) => trackedJobs.push(repoId),
+      onSyncCompleted: vi.fn(),
+      onStartPolling: async (repoId) => {
+        polledRepos.push(repoId);
+      },
+    });
+
+    // User clicks Cancel while POST /api/ingest/upload/finalize is still in flight
+    cancelRequested = true;
+    controller.abort();
+
+    // Server finalization response resolves with an allocated repo_id
+    resolveFinalize({
+      repo_id: 'repo_batch_race',
+      repo_url: 'local://large-proj',
+      total_files_discovered: 1,
+      supported_files: 1,
+      ignored_files: 0,
+      files_processed: 1,
+      language_counts: { Python: 1 },
+      status: 'queued',
+      ingestion_status: 'queued',
+      indexing_status: 'pending',
+      total_chunks: 0,
+      indexed_chunks: 0,
+    });
+
+    const outcome = await runPromise;
+    expect(outcome).toBe('cancelled');
+    expect(cancelledRepos).toEqual(['repo_batch_race']);
+    expect(trackedJobs).toEqual([]);
+    expect(polledRepos).toEqual([]);
+    expect(cancelledSessions).toEqual([]);
+  });
+
+  it('never starts polling or saves job when handleScheduledIngestionOutcome sees cancellation', async () => {
+    const cancelledRepos: string[] = [];
+    const trackedJobs: string[] = [];
+    const polledRepos: string[] = [];
+
+    const outcome = await handleScheduledIngestionOutcome({
+      scheduled: {
+        repo_id: 'repo_never_poll',
+        repo_url: 'https://github.com/org/repo.git',
+        total_files_discovered: 0,
+        supported_files: 0,
+        ignored_files: 0,
+        files_processed: 0,
+        language_counts: {},
+        status: 'queued',
+        ingestion_status: 'queued',
+        indexing_status: 'pending',
+        total_chunks: 0,
+        indexed_chunks: 0,
+      },
+      fallbackRepoUrl: 'https://github.com/org/repo.git',
+      isCancelled: () => true,
+      cancelIngestion: async (repoId) => {
+        cancelledRepos.push(repoId);
+      },
+      onTrackJob: (repoId) => trackedJobs.push(repoId),
+      onSyncCompleted: vi.fn(),
+      onStartPolling: async (repoId) => {
+        polledRepos.push(repoId);
+      },
+    });
+
+    expect(outcome).toBe('cancelled');
+    expect(cancelledRepos).toEqual(['repo_never_poll']);
+    expect(trackedJobs).toEqual([]);
+    expect(polledRepos).toEqual([]);
+  });
+
+  it('maps sidebar intelligence items and scrolls all ExplorerView target sections cleanly', () => {
+    expect(mapNavToExplorerFocusSection('explorer')).toBe('explorer');
+    expect(mapNavToExplorerFocusSection('graph')).toBe('graph');
+    expect(mapNavToExplorerFocusSection('impact')).toBe('impact');
+    expect(mapNavToExplorerFocusSection('review')).toBe('review');
+
+    // Dedicated section links must not jump back to top of window before section scroll
+    expect(shouldScrollToPageTopOnNav('graph')).toBe(false);
+    expect(shouldScrollToPageTopOnNav('impact')).toBe(false);
+    expect(shouldScrollToPageTopOnNav('review')).toBe(false);
+    expect(shouldScrollToPageTopOnNav('evaluation')).toBe(false);
+    expect(shouldScrollToPageTopOnNav('explorer')).toBe(true);
+    expect(shouldScrollToPageTopOnNav('dashboard')).toBe(true);
+
+    const makeSectionSpy = () => ({ scrollIntoView: vi.fn() }) as unknown as HTMLElement & {
+      scrollIntoView: ReturnType<typeof vi.fn>;
+    };
+
+    const sourceEl = makeSectionSpy();
+    const graphEl = makeSectionSpy();
+    const impactEl = makeSectionSpy();
+    const reviewEl = makeSectionSpy();
+    const refs = { source: sourceEl, graph: graphEl, impact: impactEl, review: reviewEl };
+
+    const focusedGraph = scrollExplorerSectionIntoView('graph', refs);
+    expect(focusedGraph).toBe(graphEl);
+    expect(graphEl.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+    expect(impactEl.scrollIntoView).not.toHaveBeenCalled();
+    expect(reviewEl.scrollIntoView).not.toHaveBeenCalled();
+
+    const focusedImpact = scrollExplorerSectionIntoView('impact', refs);
+    expect(focusedImpact).toBe(impactEl);
+    expect(impactEl.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+
+    const focusedReview = scrollExplorerSectionIntoView('review', refs);
+    expect(focusedReview).toBe(reviewEl);
+    expect(reviewEl.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+
+    const focusedSource = scrollExplorerSectionIntoView('explorer', refs);
+    expect(focusedSource).toBe(sourceEl);
+    expect(sourceEl.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+  });
+
+  it('prevents duplicate POST /cancel requests and triggers immediate status polling', async () => {
+    let cancellingRepoId: string | null = null;
+    let resolveCancel!: () => void;
+    const cancelCalls: string[] = [];
+    const pollCalls: string[] = [];
+    const markedCancelling: string[] = [];
+    const timerClears: number[] = [];
+
+    const firstAttempt = cancelScheduledIngestionJob({
+      repoId: 'repo_mid_embed',
+      getCancellingRepoId: () => cancellingRepoId,
+      setCancellingRepoId: (id) => {
+        cancellingRepoId = id;
+      },
+      clearPollTimer: () => {
+        timerClears.push(1);
+      },
+      onMarkCancelling: (id) => {
+        markedCancelling.push(id);
+      },
+      cancelIngestion: (repoId) => {
+        cancelCalls.push(repoId);
+        return new Promise<void>((resolve) => {
+          resolveCancel = resolve;
+        });
+      },
+      pollStatus: async (repoId) => {
+        pollCalls.push(repoId);
+      },
+    });
+
+    // Repeated Cancel click while cancellation is already in progress must be a no-op
+    const duplicateAttempt = await cancelScheduledIngestionJob({
+      repoId: 'repo_mid_embed',
+      getCancellingRepoId: () => cancellingRepoId,
+      setCancellingRepoId: (id) => {
+        cancellingRepoId = id;
+      },
+      clearPollTimer: () => {
+        timerClears.push(2);
+      },
+      onMarkCancelling: (id) => {
+        markedCancelling.push(id);
+      },
+      cancelIngestion: async (repoId) => {
+        cancelCalls.push(repoId);
+      },
+      pollStatus: async (repoId) => {
+        pollCalls.push(repoId);
+      },
+    });
+
+    expect(duplicateAttempt).toBe(false);
+    expect(cancelCalls).toEqual(['repo_mid_embed']);
+    expect(markedCancelling).toEqual(['repo_mid_embed']);
+    expect(pollCalls).toEqual([]);
+
+    resolveCancel();
+    const firstResult = await firstAttempt;
+    expect(firstResult).toBe(true);
+    expect(pollCalls).toEqual(['repo_mid_embed']);
+    expect(timerClears.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('reconciles state via immediate poll when POST /cancel returns 404 or schedules quick poll if GET /status is in flight', async () => {
+    let cancellingA: string | null = null;
+    const pollCallsA: string[] = [];
+
+    const okAfter404 = await cancelScheduledIngestionJob({
+      repoId: 'repo_already_done',
+      getCancellingRepoId: () => cancellingA,
+      setCancellingRepoId: (id) => {
+        cancellingA = id;
+      },
+      clearPollTimer: vi.fn(),
+      onMarkCancelling: vi.fn(),
+      cancelIngestion: async () => {
+        throw new Error('HTTP 404: No active ingestion job found');
+      },
+      pollStatus: async (repoId) => {
+        pollCallsA.push(repoId);
+      },
+    });
+
+    expect(okAfter404).toBe(true);
+    expect(pollCallsA).toEqual(['repo_already_done']);
+
+    let cancellingB: string | null = null;
+    const directPollsB: string[] = [];
+    const quickPollsB: string[] = [];
+
+    const scheduledQuick = await cancelScheduledIngestionJob({
+      repoId: 'repo_poll_in_flight',
+      getCancellingRepoId: () => cancellingB,
+      setCancellingRepoId: (id) => {
+        cancellingB = id;
+      },
+      clearPollTimer: vi.fn(),
+      onMarkCancelling: vi.fn(),
+      cancelIngestion: async () => ({ status: 'cancelled' }),
+      pollStatus: async (repoId) => {
+        directPollsB.push(repoId);
+      },
+      isPollingInFlight: () => true,
+      onScheduleQuickPoll: (repoId) => {
+        quickPollsB.push(repoId);
+      },
+    });
+
+    expect(scheduledQuick).toBe(true);
+    expect(directPollsB).toEqual([]);
+    expect(quickPollsB).toEqual(['repo_poll_in_flight']);
+  });
+
+  it('surfaces backend HTTP 413 error details cleanly during runCodeReview', async () => {
+    const client = new ApiClient('http://127.0.0.1:8001');
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          detail:
+            'Code review prompt exceeded the AI provider payload or token limit. Try narrowing to a specific file.',
+        }),
+        {
+          status: 413,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      await expect(
+        client.runCodeReview({ repo_id: 'repo_87', max_findings: 10 })
+      ).rejects.toMatchObject({
+        name: 'ApiError',
+        statusCode: 413,
+        message:
+          'Code review prompt exceeded the AI provider payload or token limit. Try narrowing to a specific file.',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

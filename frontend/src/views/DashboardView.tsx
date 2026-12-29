@@ -17,6 +17,9 @@ import {
   Play,
   FileText,
   Scale,
+  FolderGit2,
+  Trash2,
+  FolderOpen,
 } from 'lucide-react';
 import {
   IngestionSummary,
@@ -26,14 +29,23 @@ import {
   EvalTelemetryMetricsResponse,
   EvalRunResponse,
   EvalDatasetItem,
+  SavedProject,
   SearchMode,
 } from '../types';
 import { apiClient, ApiError } from '../api/client';
+import { formatSavedProjectLabel, formatShortTimestamp } from '../utils/workspace';
 
 interface DashboardViewProps {
   activeRepo: IngestionSummary | null;
   onNavigate: (tab: NavTab) => void;
   focusSection?: 'overview' | 'evaluation';
+  savedProjects?: SavedProject[];
+  isLoadingProjects?: boolean;
+  projectsError?: string | null;
+  deletingRepoId?: string | null;
+  onSelectProject?: (project: SavedProject) => void;
+  onDeleteProject?: (repoId: string) => Promise<void>;
+  onRefreshProjects?: () => void;
 }
 
 const CHART_PALETTE = [
@@ -64,8 +76,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   activeRepo,
   onNavigate,
   focusSection = 'overview',
+  savedProjects = [],
+  isLoadingProjects = false,
+  projectsError = null,
+  deletingRepoId = null,
+  onSelectProject,
+  onDeleteProject,
+  onRefreshProjects,
 }) => {
   const isIndexReady = activeRepo && activeRepo.indexing_status === 'completed';
+  const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<string | null>(null);
+  const [projectDeleteError, setProjectDeleteError] = useState<string | null>(null);
   const [analytics, setAnalytics] = useState<RepoAnalyticsResponse | null>(null);
   const [isLoadingAnalytics, setIsLoadingAnalytics] = useState(false);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
@@ -478,6 +499,176 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               : 'Strict repo_id isolation'}
           </div>
         </div>
+      </div>
+
+      {/* Saved Projects Library */}
+      <div className="glass-card" id="saved-projects-section">
+        <div className="section-header">
+          <div>
+            <div className="card-title">
+              <FolderGit2 size={18} color="var(--accent-cyan)" />
+              Saved Projects
+            </div>
+            <div className="card-desc">
+              Switch between your PostgreSQL-persisted indexed repositories or delete old workspaces and their vectors
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {onRefreshProjects && (
+              <button
+                type="button"
+                onClick={onRefreshProjects}
+                disabled={isLoadingProjects}
+                className="btn btn-secondary"
+                style={{ padding: '7px 14px', fontSize: '0.8125rem' }}
+              >
+                <RefreshCw size={14} className={isLoadingProjects ? 'animate-spin' : ''} />
+                Refresh
+              </button>
+            )}
+          </div>
+        </div>
+
+        {(projectsError || projectDeleteError) && (
+          <div className="alert-banner danger" style={{ marginBottom: '14px' }}>
+            <AlertCircle size={16} />
+            <div>{projectDeleteError || projectsError}</div>
+          </div>
+        )}
+
+        {isLoadingProjects && savedProjects.length === 0 ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', color: 'var(--text-secondary)', fontSize: '0.84rem', padding: '12px 0' }}>
+            <Loader2 size={16} className="animate-spin" />
+            Loading saved projects...
+          </div>
+        ) : savedProjects.length === 0 ? (
+          <div style={{ color: 'var(--text-secondary)', fontSize: '0.84rem', padding: '6px 0' }}>
+            No saved projects found for this account yet. Use Repository Analyzer to index a GitHub repository or local folder.
+          </div>
+        ) : (
+          <div className="saved-projects-grid">
+            {savedProjects.map((project) => {
+              const isSelected = activeRepo?.repo_id === project.repo_id;
+              const isDeleting = deletingRepoId === project.repo_id;
+              const isConfirming = confirmDeleteRepoId === project.repo_id;
+              const statusTone =
+                project.indexing_status === 'completed'
+                  ? 'success'
+                  : project.indexing_status === 'failed'
+                    ? 'danger'
+                    : 'warning';
+              const topLangs = Object.entries(project.language_counts || {}).slice(0, 3);
+
+              return (
+                <div
+                  key={project.repo_id}
+                  className={`saved-project-card ${isSelected ? 'active' : ''}`}
+                >
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                      <span className={`status-badge ${statusTone}`} style={{ fontSize: '0.68rem' }}>
+                        <span className="status-dot"></span>
+                        {project.indexing_status.toUpperCase()}
+                      </span>
+                      <span className="status-badge cyan" style={{ fontSize: '0.68rem' }}>
+                        {project.source_mode === 'local' ? 'Local Folder' : 'GitHub'}
+                      </span>
+                    </div>
+
+                    <div className="saved-project-title" title={project.repo_url}>
+                      {formatSavedProjectLabel(project)}
+                    </div>
+
+                    <div style={{ fontSize: '0.73rem', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)', marginTop: '4px', overflowWrap: 'anywhere' }}>
+                      {project.repo_id} • {project.files_processed} files • {project.indexed_chunks} chunks • {project.chat_sessions_count} chats
+                    </div>
+
+                    {topLangs.length > 0 && (
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '8px' }}>
+                        {topLangs.map(([lang, count]) => (
+                          <span key={lang} className="badge badge-neutral" style={{ fontSize: '0.66rem' }}>
+                            {lang}: {count}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {project.updated_at && (
+                      <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '8px' }}>
+                        Updated {formatShortTimestamp(project.updated_at)}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="saved-project-actions">
+                    <button
+                      type="button"
+                      className={isSelected ? 'btn btn-secondary' : 'btn btn-primary'}
+                      style={{ padding: '7px 12px', fontSize: '0.78rem' }}
+                      disabled={isDeleting}
+                      onClick={() => {
+                        setProjectDeleteError(null);
+                        onSelectProject?.(project);
+                      }}
+                    >
+                      <FolderOpen size={14} />
+                      {isSelected ? 'Active Workspace' : 'Open Project'}
+                    </button>
+
+                    {onDeleteProject && (
+                      isConfirming ? (
+                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ padding: '6px 10px', fontSize: '0.74rem', borderColor: 'var(--accent-rose)', color: 'var(--accent-rose)' }}
+                            disabled={isDeleting}
+                            onClick={async () => {
+                              setProjectDeleteError(null);
+                              try {
+                                await onDeleteProject(project.repo_id);
+                                setConfirmDeleteRepoId(null);
+                              } catch (err: any) {
+                                setProjectDeleteError(err?.message || 'Failed to delete saved project.');
+                                setConfirmDeleteRepoId(null);
+                              }
+                            }}
+                          >
+                            {isDeleting ? <Loader2 size={13} className="animate-spin" /> : 'Confirm Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ padding: '6px 10px', fontSize: '0.74rem' }}
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteRepoId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ padding: '7px 10px', fontSize: '0.78rem', color: 'var(--accent-rose)' }}
+                          disabled={isDeleting}
+                          aria-label={`Delete project ${project.repo_id}`}
+                          onClick={() => {
+                            setProjectDeleteError(null);
+                            setConfirmDeleteRepoId(project.repo_id);
+                          }}
+                        >
+                          {isDeleting ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                          Delete
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Active Repository Overview & Analytics */}

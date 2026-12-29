@@ -28,6 +28,15 @@ import {
   ForgotPasswordPayload,
   ResetPasswordPayload,
   MessageResponse,
+  LegacyRepoClaimPayload,
+  LegacyRepoClaimResponse,
+  SavedProject,
+  SavedProjectListResponse,
+  ProjectDeleteResponse,
+  ChatSession,
+  ChatSessionListResponse,
+  ChatSessionDetailResponse,
+  ChatSessionDeleteResponse,
 } from '../types';
 
 export class ApiError extends Error {
@@ -40,6 +49,19 @@ export class ApiError extends Error {
     this.statusCode = statusCode;
     this.detail = detail;
   }
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  return (err as { name?: unknown }).name === 'AbortError';
+}
+
+export function createAbortError(message: string = 'Request cancelled.'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
 }
 
 /**
@@ -145,6 +167,9 @@ export class ApiClient {
         ...(headers ? { headers } : {}),
       });
     } catch (networkError: any) {
+      if (options.signal?.aborted || isAbortError(networkError)) {
+        throw isAbortError(networkError) ? networkError : createAbortError();
+      }
       throw new ApiError(
         'Unable to connect to backend server. Please verify the FastAPI service is running.',
         0,
@@ -166,8 +191,14 @@ export class ApiClient {
               .join('; ');
           }
         }
-      } catch {
+      } catch (parseErr) {
+        if (options.signal?.aborted || isAbortError(parseErr)) {
+          throw isAbortError(parseErr) ? parseErr : createAbortError();
+        }
         // Fallback to text status
+      }
+      if (options.signal?.aborted) {
+        throw createAbortError();
       }
       const apiError = new ApiError(errorDetail, response.status, errorDetail);
       // Do not treat an operator X-API-Key rejection as a user JWT expiration.
@@ -186,7 +217,19 @@ export class ApiClient {
       return undefined as T;
     }
 
-    const rawText = await response.text();
+    let rawText: string;
+    try {
+      rawText = await response.text();
+    } catch (readErr) {
+      if (options.signal?.aborted || isAbortError(readErr)) {
+        throw isAbortError(readErr) ? readErr : createAbortError();
+      }
+      throw new ApiError(
+        'Unable to read response body from the backend server.',
+        response.status,
+        readErr instanceof Error ? readErr.message : String(readErr)
+      );
+    }
     if (!rawText.trim()) {
       throw new ApiError(
         'Received an empty response from the backend server.',
@@ -209,11 +252,12 @@ export class ApiClient {
   /**
    * Ingest and index a public GitHub HTTPS repository.
    */
-  public async ingestRepository(repoUrl: string): Promise<IngestionSummary> {
+  public async ingestRepository(repoUrl: string, signal?: AbortSignal): Promise<IngestionSummary> {
     const payload: IngestRequest = { repo_url: repoUrl.trim() };
     return this.request<IngestionSummary>('/api/ingest', {
       method: 'POST',
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -222,7 +266,8 @@ export class ApiClient {
    */
   public async ingestLocalFolder(
     items: Array<{ file: File; relativePath: string }>,
-    folderName?: string
+    folderName?: string,
+    signal?: AbortSignal
   ): Promise<IngestionSummary> {
     const formData = new FormData();
     const cleanFolder = folderName?.trim();
@@ -236,6 +281,7 @@ export class ApiClient {
     return this.request<IngestionSummary>('/api/ingest/upload', {
       method: 'POST',
       body: formData,
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -243,11 +289,13 @@ export class ApiClient {
    * Allocate a resumable batched upload session for large local folders.
    */
   public async createUploadSession(
-    payload: UploadSessionCreateRequest
+    payload: UploadSessionCreateRequest,
+    signal?: AbortSignal
   ): Promise<UploadSessionResponse> {
     return this.request<UploadSessionResponse>('/api/ingest/upload/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -257,7 +305,8 @@ export class ApiClient {
   public async uploadFolderBatch(
     sessionId: string,
     batchIndex: number,
-    items: LocalUploadFileItem[]
+    items: LocalUploadFileItem[],
+    signal?: AbortSignal
   ): Promise<UploadBatchResponse> {
     const formData = new FormData();
     formData.append('session_id', sessionId);
@@ -269,17 +318,22 @@ export class ApiClient {
     return this.request<UploadBatchResponse>('/api/ingest/upload/batch', {
       method: 'POST',
       body: formData,
+      ...(signal ? { signal } : {}),
     });
   }
 
   /**
    * Finalize an upload session and start background ingestion & indexing.
    */
-  public async finalizeUploadSession(sessionId: string): Promise<IngestionSummary> {
+  public async finalizeUploadSession(
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<IngestionSummary> {
     const payload: UploadSessionFinalizeRequest = { session_id: sessionId };
     return this.request<IngestionSummary>('/api/ingest/upload/finalize', {
       method: 'POST',
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -321,17 +375,21 @@ export class ApiClient {
     repoId: string,
     question: string,
     topK?: number,
-    searchMode?: SearchMode
+    searchMode?: SearchMode,
+    sessionId?: string,
+    signal?: AbortSignal
   ): Promise<ChatResponse> {
     const payload: ChatRequest = {
       repo_id: repoId.trim(),
       question: question.trim(),
       ...(typeof topK === 'number' ? { top_k: topK } : {}),
       ...(searchMode ? { search_mode: searchMode } : {}),
+      ...(sessionId && sessionId.trim() ? { session_id: sessionId.trim() } : {}),
     };
     return this.request<ChatResponse>('/api/chat', {
       method: 'POST',
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -473,6 +531,109 @@ export class ApiClient {
         new_password: payload.new_password,
       }),
     });
+  }
+
+  /**
+   * Securely claim ownership of an unowned legacy repository indexed in ChromaDB.
+   */
+  public async claimLegacyRepository(
+    repoId: string,
+    payload: LegacyRepoClaimPayload = {}
+  ): Promise<LegacyRepoClaimResponse> {
+    return this.request<LegacyRepoClaimResponse>(
+      `/api/repos/${encodeURIComponent(repoId.trim())}/claim`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          display_name: payload.display_name ?? null,
+          repo_url: payload.repo_url ?? null,
+        }),
+      }
+    );
+  }
+
+  /**
+   * List all saved repository projects owned by the authenticated user.
+   */
+  public async listSavedProjects(): Promise<SavedProjectListResponse> {
+    return this.request<SavedProjectListResponse>('/api/projects', { method: 'GET' });
+  }
+
+  /**
+   * Retrieve metadata and status for a single owned saved repository.
+   */
+  public async getSavedProject(repoId: string): Promise<SavedProject> {
+    return this.request<SavedProject>(
+      `/api/projects/${encodeURIComponent(repoId.trim())}`,
+      { method: 'GET' }
+    );
+  }
+
+  /**
+   * Permanently delete an owned saved project (ChromaDB vectors + PostgreSQL metadata + chat history).
+   */
+  public async deleteSavedProject(repoId: string): Promise<ProjectDeleteResponse> {
+    return this.request<ProjectDeleteResponse>(
+      `/api/projects/${encodeURIComponent(repoId.trim())}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  /**
+   * List persistent chat sessions belonging to an owned repository.
+   */
+  public async listChatSessions(repoId: string): Promise<ChatSessionListResponse> {
+    return this.request<ChatSessionListResponse>(
+      `/api/repos/${encodeURIComponent(repoId.trim())}/chat/sessions`,
+      { method: 'GET' }
+    );
+  }
+
+  /**
+   * Create a new persistent chat session for an owned repository.
+   */
+  public async createChatSession(repoId: string, title?: string): Promise<ChatSession> {
+    const cleanTitle = title?.trim();
+    return this.request<ChatSession>(
+      `/api/repos/${encodeURIComponent(repoId.trim())}/chat/sessions`,
+      {
+        method: 'POST',
+        body: JSON.stringify(cleanTitle ? { title: cleanTitle } : {}),
+      }
+    );
+  }
+
+  /**
+   * Retrieve a persisted chat session and its complete ordered message history.
+   */
+  public async getChatSession(sessionId: string): Promise<ChatSessionDetailResponse> {
+    return this.request<ChatSessionDetailResponse>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId.trim())}`,
+      { method: 'GET' }
+    );
+  }
+
+  /**
+   * Rename an owned persistent chat session.
+   */
+  public async renameChatSession(sessionId: string, title: string): Promise<ChatSession> {
+    return this.request<ChatSession>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId.trim())}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ title: title.trim() }),
+      }
+    );
+  }
+
+  /**
+   * Delete an owned persistent chat session and its messages.
+   */
+  public async deleteChatSession(sessionId: string): Promise<ChatSessionDeleteResponse> {
+    return this.request<ChatSessionDeleteResponse>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId.trim())}`,
+      { method: 'DELETE' }
+    );
   }
 }
 

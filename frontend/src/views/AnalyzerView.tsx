@@ -19,15 +19,51 @@ import {
   IngestionStatusResponse,
   IngestionSummary,
   LocalUploadFileItem,
+  UploadSessionResponse,
 } from '../types';
-import { apiClient, ApiError } from '../api/client';
+import { apiClient, ApiError, createAbortError, isAbortError } from '../api/client';
+import {
+  ACTIVE_INGEST_STORAGE_KEY,
+  clearStoredActiveIngestion,
+} from '../context/AuthContext';
 
-export const ACTIVE_INGEST_STORAGE_KEY = 'codebase-rag-active-ingestion';
+export { ACTIVE_INGEST_STORAGE_KEY };
 const POLL_INTERVAL_MS = 1500;
 
 export interface PersistedIngestionJob {
   repo_id: string;
   repo_url: string;
+  user_id?: string;
+}
+
+export interface DeletedProjectNotice {
+  repoId: string;
+  repoUrl?: string;
+  wasActiveRepo: boolean;
+  seq: number;
+}
+
+export function shouldResetAnalyzerOnProjectDelete(params: {
+  deleted: DeletedProjectNotice | null | undefined;
+  activeJobRepoId: string | null;
+  jobStatusRepoId: string | null;
+  currentRepoUrl: string;
+}): boolean {
+  const { deleted, activeJobRepoId, jobStatusRepoId, currentRepoUrl } = params;
+  if (!deleted || !deleted.repoId) {
+    return false;
+  }
+  if (activeJobRepoId) {
+    return activeJobRepoId === deleted.repoId;
+  }
+  if (jobStatusRepoId) {
+    return jobStatusRepoId === deleted.repoId;
+  }
+  if (deleted.wasActiveRepo) {
+    return true;
+  }
+  const cleanDeletedUrl = deleted.repoUrl?.trim() || '';
+  return Boolean(cleanDeletedUrl && currentRepoUrl.trim() === cleanDeletedUrl);
 }
 
 /**
@@ -50,7 +86,7 @@ export function isNotFoundApiError(err: unknown): err is ApiError {
   return err instanceof ApiError && err.statusCode === 404;
 }
 
-export function readPersistedIngestionJob(): PersistedIngestionJob | null {
+export function readPersistedIngestionJob(expectedUserId?: string | null): PersistedIngestionJob | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) {
       return null;
@@ -66,9 +102,18 @@ export function readPersistedIngestionJob(): PersistedIngestionJob | null {
       typeof parsed?.repo_url === 'string' &&
       parsed.repo_url.trim()
     ) {
+      const storedUserId = typeof parsed.user_id === 'string' ? parsed.user_id.trim() : '';
+      if (expectedUserId !== undefined) {
+        const cleanExpected = expectedUserId?.trim() || '';
+        if (!cleanExpected || !storedUserId || storedUserId !== cleanExpected) {
+          window.sessionStorage.removeItem(ACTIVE_INGEST_STORAGE_KEY);
+          return null;
+        }
+      }
       return {
         repo_id: parsed.repo_id.trim(),
         repo_url: parsed.repo_url.trim(),
+        ...(storedUserId ? { user_id: storedUserId } : {}),
       };
     }
     window.sessionStorage.removeItem(ACTIVE_INGEST_STORAGE_KEY);
@@ -85,12 +130,18 @@ export function savePersistedIngestionJob(job: PersistedIngestionJob): void {
     }
     const repoId = job.repo_id.trim();
     const repoUrl = job.repo_url.trim();
+    const userId = job.user_id?.trim() || '';
     if (!repoId || !repoUrl) {
       return;
     }
+    const payload: PersistedIngestionJob = {
+      repo_id: repoId,
+      repo_url: repoUrl,
+      ...(userId ? { user_id: userId } : {}),
+    };
     window.sessionStorage.setItem(
       ACTIVE_INGEST_STORAGE_KEY,
-      JSON.stringify({ repo_id: repoId, repo_url: repoUrl })
+      JSON.stringify(payload)
     );
   } catch {
     // Safe fallback when sessionStorage is unavailable
@@ -98,14 +149,7 @@ export function savePersistedIngestionJob(job: PersistedIngestionJob): void {
 }
 
 export function clearPersistedIngestionJob(): void {
-  try {
-    if (typeof window === 'undefined' || !window.sessionStorage) {
-      return;
-    }
-    window.sessionStorage.removeItem(ACTIVE_INGEST_STORAGE_KEY);
-  } catch {
-    // Safe fallback when sessionStorage is unavailable
-  }
+  clearStoredActiveIngestion();
 }
 
 function buildTrackingStatusSeed(
@@ -137,6 +181,8 @@ const PROGRESS_STAGES: { key: IngestionStage; label: string }[] = [
   { key: 'completed', label: 'Completed' },
 ];
 
+const CANCELLING_POLL_INTERVAL_MS = 400;
+
 const LOCAL_UPLOAD_MAX_FILES = 20000;
 const LOCAL_UPLOAD_MAX_BYTES = 536_870_912; // 512 MB safe workstation default (configurable server-side up to 2 GB)
 const SINGLE_REQUEST_MAX_FILES = 50;
@@ -150,6 +196,290 @@ export interface BatchUploadProgressState {
   totalFiles: number;
   uploadedBytes: number;
   totalBytes: number;
+}
+
+export interface ResumableUploadState {
+  sessionId: string;
+  folderKey: string;
+  batches: LocalUploadFileItem[][];
+  nextBatchIndex: number;
+  uploadedFiles: number;
+  uploadedBytes: number;
+  totalFiles: number;
+  totalBytes: number;
+}
+
+/**
+ * Reconcile a newly scheduled ingestion response with late user cancellation,
+ * persisting/polling only when the request has not been cancelled.
+ */
+export async function handleScheduledIngestionOutcome(params: {
+  scheduled: IngestionSummary;
+  fallbackRepoUrl: string;
+  isCancelled: () => boolean;
+  cancelIngestion: (repoId: string) => Promise<unknown>;
+  onTrackJob: (repoId: string, repoUrl: string) => void;
+  onSyncCompleted: (summary: IngestionSummary) => void;
+  onStartPolling: (repoId: string) => Promise<void>;
+}): Promise<'cancelled' | 'completed' | 'polling'> {
+  if (params.isCancelled()) {
+    if (params.scheduled?.repo_id) {
+      await Promise.resolve(params.cancelIngestion(params.scheduled.repo_id)).catch(() => { });
+    }
+    return 'cancelled';
+  }
+
+  if (params.scheduled.status === 'completed' && params.scheduled.indexing_status === 'completed') {
+    clearPersistedIngestionJob();
+    params.onSyncCompleted(params.scheduled);
+    return 'completed';
+  }
+
+  const resolvedUrl = params.scheduled.repo_url || params.fallbackRepoUrl;
+  params.onTrackJob(params.scheduled.repo_id, resolvedUrl);
+
+  if (params.isCancelled()) {
+    clearPersistedIngestionJob();
+    if (params.scheduled?.repo_id) {
+      await Promise.resolve(params.cancelIngestion(params.scheduled.repo_id)).catch(() => { });
+    }
+    return 'cancelled';
+  }
+
+  await params.onStartPolling(params.scheduled.repo_id);
+  return 'polling';
+}
+
+export interface LocalFolderUploadExecutionParams {
+  folderName: string;
+  items: LocalUploadFileItem[];
+  totalBytes: number;
+  existingResumeState: ResumableUploadState | null;
+  signal: AbortSignal;
+  isCancelled: () => boolean;
+  ingestLocalFolder: (
+    items: LocalUploadFileItem[],
+    folderName: string,
+    signal?: AbortSignal
+  ) => Promise<IngestionSummary>;
+  createUploadSession: (
+    payload: { folder_name?: string; total_files: number; total_bytes: number },
+    signal?: AbortSignal
+  ) => Promise<UploadSessionResponse>;
+  uploadBatchWithRetry: (
+    sessionId: string,
+    batchIndex: number,
+    batchItems: LocalUploadFileItem[],
+    signal: AbortSignal
+  ) => Promise<unknown>;
+  finalizeUploadSession: (sessionId: string, signal?: AbortSignal) => Promise<IngestionSummary>;
+  cancelUploadSession: (sessionId: string) => Promise<unknown>;
+  cancelIngestion: (repoId: string) => Promise<unknown>;
+  onResumeStateChange: (state: ResumableUploadState | null) => void;
+  onHasResumableChange: (hasResumable: boolean) => void;
+  onBatchProgress: (progress: BatchUploadProgressState | null) => void;
+  onUploadingDone: () => void;
+  onTrackJob: (repoId: string, repoUrl: string) => void;
+  onSyncCompleted: (summary: IngestionSummary) => void;
+  onStartPolling: (repoId: string) => Promise<void>;
+}
+
+/**
+ * Execute either single-request or resumable batched local folder upload with
+ * strict post-await cancellation checks at every async boundary.
+ */
+export async function executeLocalFolderUpload(
+  params: LocalFolderUploadExecutionParams
+): Promise<'cancelled' | 'completed' | 'polling'> {
+  const folderKey = `${params.folderName}:${params.items.length}:${params.totalBytes}`;
+  const resumeState =
+    params.existingResumeState && params.existingResumeState.folderKey === folderKey
+      ? params.existingResumeState
+      : null;
+
+  const useSingleRequest =
+    !resumeState &&
+    params.items.length <= SINGLE_REQUEST_MAX_FILES &&
+    params.totalBytes <= SINGLE_REQUEST_MAX_BYTES;
+
+  const checkCancelled = () => params.signal.aborted || params.isCancelled();
+  let scheduled: IngestionSummary;
+
+  if (useSingleRequest) {
+    params.onBatchProgress(null);
+    scheduled = await params.ingestLocalFolder(params.items, params.folderName, params.signal);
+    if (checkCancelled()) {
+      if (scheduled?.repo_id) {
+        await Promise.resolve(params.cancelIngestion(scheduled.repo_id)).catch(() => { });
+      }
+      return 'cancelled';
+    }
+  } else {
+    let activeResume = resumeState;
+    if (!activeResume) {
+      const session = await params.createUploadSession(
+        {
+          folder_name: params.folderName,
+          total_files: params.items.length,
+          total_bytes: params.totalBytes,
+        },
+        params.signal
+      );
+      if (checkCancelled()) {
+        if (session?.session_id) {
+          await Promise.resolve(params.cancelUploadSession(session.session_id)).catch(() => { });
+        }
+        return 'cancelled';
+      }
+      const batches = partitionUploadBatches(
+        params.items,
+        session.max_batch_files,
+        session.max_batch_bytes
+      );
+      activeResume = {
+        sessionId: session.session_id,
+        folderKey,
+        batches,
+        nextBatchIndex: 0,
+        uploadedFiles: 0,
+        uploadedBytes: 0,
+        totalFiles: params.items.length,
+        totalBytes: params.totalBytes,
+      };
+      params.onResumeStateChange(activeResume);
+    }
+
+    const totalBatches = activeResume.batches.length;
+    for (let idx = activeResume.nextBatchIndex; idx < totalBatches; idx += 1) {
+      if (checkCancelled()) {
+        await Promise.resolve(params.cancelUploadSession(activeResume.sessionId)).catch(() => { });
+        params.onResumeStateChange(null);
+        params.onHasResumableChange(false);
+        params.onBatchProgress(null);
+        return 'cancelled';
+      }
+      params.onBatchProgress({
+        sessionId: activeResume.sessionId,
+        currentBatch: idx + 1,
+        totalBatches,
+        uploadedFiles: activeResume.uploadedFiles,
+        totalFiles: activeResume.totalFiles,
+        uploadedBytes: activeResume.uploadedBytes,
+        totalBytes: activeResume.totalBytes,
+      });
+
+      const batchItems = activeResume.batches[idx];
+      await params.uploadBatchWithRetry(activeResume.sessionId, idx, batchItems, params.signal);
+      if (checkCancelled()) {
+        await Promise.resolve(params.cancelUploadSession(activeResume.sessionId)).catch(() => { });
+        params.onResumeStateChange(null);
+        params.onHasResumableChange(false);
+        params.onBatchProgress(null);
+        return 'cancelled';
+      }
+
+      const batchBytes = batchItems.reduce((sum, item) => sum + (item.file.size || 0), 0);
+      activeResume.nextBatchIndex = idx + 1;
+      activeResume.uploadedFiles += batchItems.length;
+      activeResume.uploadedBytes += batchBytes;
+      params.onHasResumableChange(idx + 1 < totalBatches);
+      params.onBatchProgress({
+        sessionId: activeResume.sessionId,
+        currentBatch: idx + 1,
+        totalBatches,
+        uploadedFiles: activeResume.uploadedFiles,
+        totalFiles: activeResume.totalFiles,
+        uploadedBytes: activeResume.uploadedBytes,
+        totalBytes: activeResume.totalBytes,
+      });
+    }
+
+    if (checkCancelled()) {
+      await Promise.resolve(params.cancelUploadSession(activeResume.sessionId)).catch(() => { });
+      params.onResumeStateChange(null);
+      params.onHasResumableChange(false);
+      params.onBatchProgress(null);
+      return 'cancelled';
+    }
+
+    scheduled = await params.finalizeUploadSession(activeResume.sessionId, params.signal);
+    params.onResumeStateChange(null);
+    params.onHasResumableChange(false);
+    params.onBatchProgress(null);
+
+    if (checkCancelled()) {
+      if (scheduled?.repo_id) {
+        await Promise.resolve(params.cancelIngestion(scheduled.repo_id)).catch(() => { });
+      }
+      return 'cancelled';
+    }
+  }
+
+  if (checkCancelled()) {
+    if (scheduled?.repo_id) {
+      await Promise.resolve(params.cancelIngestion(scheduled.repo_id)).catch(() => { });
+    }
+    return 'cancelled';
+  }
+
+  params.onUploadingDone();
+
+  return handleScheduledIngestionOutcome({
+    scheduled,
+    fallbackRepoUrl: `local://${params.folderName}`,
+    isCancelled: checkCancelled,
+    cancelIngestion: params.cancelIngestion,
+    onTrackJob: params.onTrackJob,
+    onSyncCompleted: params.onSyncCompleted,
+    onStartPolling: params.onStartPolling,
+  });
+}
+
+export interface CancelScheduledJobParams {
+  repoId: string;
+  getCancellingRepoId: () => string | null;
+  setCancellingRepoId: (repoId: string | null) => void;
+  clearPollTimer: () => void;
+  onMarkCancelling: (repoId: string) => void;
+  cancelIngestion: (repoId: string) => Promise<unknown>;
+  pollStatus: (repoId: string) => Promise<void>;
+  onScheduleQuickPoll?: (repoId: string) => void;
+  isPollingInFlight?: () => boolean;
+}
+
+export async function cancelScheduledIngestionJob({
+  repoId,
+  getCancellingRepoId,
+  setCancellingRepoId,
+  clearPollTimer,
+  onMarkCancelling,
+  cancelIngestion,
+  pollStatus,
+  onScheduleQuickPoll,
+  isPollingInFlight,
+}: CancelScheduledJobParams): Promise<boolean> {
+  if (!repoId || getCancellingRepoId() === repoId) {
+    return false;
+  }
+
+  setCancellingRepoId(repoId);
+  clearPollTimer();
+  onMarkCancelling(repoId);
+
+  try {
+    await cancelIngestion(repoId);
+  } catch {
+    // Ignore 404 (job already reached terminal state) or transient errors;
+    // the immediate status poll below reconciles authoritative backend state.
+  }
+
+  clearPollTimer();
+  if (isPollingInFlight?.()) {
+    onScheduleQuickPoll?.(repoId);
+  } else {
+    await pollStatus(repoId);
+  }
+  return true;
 }
 
 export function partitionUploadBatches(
@@ -328,11 +658,17 @@ export function prepareSelectedFolderFiles(
 interface AnalyzerViewProps {
   activeRepo: IngestionSummary | null;
   onIngestSuccess: (summary: IngestionSummary) => void;
+  onJobStatusChange?: (status: IngestionStatusResponse | null) => void;
+  lastDeletedProject?: DeletedProjectNotice | null;
+  currentUserId?: string | null;
 }
 
 export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
   activeRepo,
   onIngestSuccess,
+  onJobStatusChange,
+  lastDeletedProject = null,
+  currentUserId = null,
 }) => {
   const initialRepoUrl =
     activeRepo?.repo_url && activeRepo.repo_url.startsWith('https://github.com/')
@@ -350,6 +686,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
   const [batchProgress, setBatchProgress] = useState<BatchUploadProgressState | null>(null);
   const [hasResumableUpload, setHasResumableUpload] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [isCancellingJob, setIsCancellingJob] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [conflictMessage, setConflictMessage] = useState<string | null>(null);
@@ -359,31 +696,38 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
   const isMountedRef = useRef(true);
   const isPollingInFlightRef = useRef(false);
   const activeJobRepoIdRef = useRef<string | null>(null);
+  const cancellingJobRepoIdRef = useRef<string | null>(null);
   const activeRepoRef = useRef<IngestionSummary | null>(activeRepo);
   const onIngestSuccessRef = useRef(onIngestSuccess);
+  const onJobStatusChangeRef = useRef(onJobStatusChange);
+  const prevUserIdRef = useRef<string | null>(currentUserId ?? null);
   const completedHandledRepoIdsRef = useRef<Set<string>>(new Set());
   const uploadCancelRequestedRef = useRef(false);
-  const uploadResumeRef = useRef<{
-    sessionId: string;
-    folderKey: string;
-    batches: LocalUploadFileItem[][];
-    nextBatchIndex: number;
-    uploadedFiles: number;
-    uploadedBytes: number;
-    totalFiles: number;
-    totalBytes: number;
-  } | null>(null);
+  const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const submissionAttemptRef = useRef(0);
+  const uploadResumeRef = useRef<ResumableUploadState | null>(null);
 
   activeRepoRef.current = activeRepo;
   onIngestSuccessRef.current = onIngestSuccess;
+  onJobStatusChangeRef.current = onJobStatusChange;
 
-  const stopPolling = () => {
-    activeJobRepoIdRef.current = null;
-    isPollingInFlightRef.current = false;
+  useEffect(() => {
+    onJobStatusChangeRef.current?.(jobStatus);
+  }, [jobStatus]);
+
+  const clearPollTimer = () => {
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+  };
+
+  const stopPolling = () => {
+    activeJobRepoIdRef.current = null;
+    cancellingJobRepoIdRef.current = null;
+    isPollingInFlightRef.current = false;
+    setIsCancellingJob(false);
+    clearPollTimer();
   };
 
   const triggerIngestSuccessOnce = (summary: IngestionSummary) => {
@@ -394,17 +738,12 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     onIngestSuccessRef.current(summary);
   };
 
-  const scheduleNextPoll = (repoId: string) => {
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-    isPollingInFlightRef.current = true;
+  const scheduleNextPoll = (repoId: string, delayMs: number = POLL_INTERVAL_MS) => {
+    clearPollTimer();
     pollTimerRef.current = window.setTimeout(() => {
       pollTimerRef.current = null;
-      isPollingInFlightRef.current = false;
       void pollStatus(repoId);
-    }, POLL_INTERVAL_MS);
+    }, delayMs);
   };
 
   const applyStatusResponse = (
@@ -434,7 +773,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
       return;
     }
 
-    if (status.status === 'failed') {
+    if (status.status === 'failed' || status.current_stage === 'cancelled') {
       clearPersistedIngestionJob();
       stopPolling();
       setIsLoading(false);
@@ -446,7 +785,10 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
         setRepoUrl(resolvedUrl);
       }
       setErrorMessage(
-        status.error_message || 'Repository ingestion or indexing failed.'
+        status.error_message ||
+          (status.current_stage === 'cancelled'
+            ? 'Repository ingestion cancelled by user.'
+            : 'Repository ingestion or indexing failed.')
       );
       return;
     }
@@ -457,7 +799,11 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     setErrorMessage(null);
     setConflictMessage(null);
     if (resolvedUrl) {
-      savePersistedIngestionJob({ repo_id: status.repo_id, repo_url: resolvedUrl });
+      savePersistedIngestionJob({
+        repo_id: status.repo_id,
+        repo_url: resolvedUrl,
+        user_id: currentUserId ?? undefined,
+      });
       if (options.fromMountRestore) {
         if (isGithubUrl) {
           setRepoUrl(resolvedUrl);
@@ -470,7 +816,28 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
         );
       }
     }
-    scheduleNextPoll(status.repo_id);
+    const isCancelling =
+      status.current_stage === 'cancelling' ||
+      cancellingJobRepoIdRef.current === status.repo_id;
+    if (isCancelling) {
+      cancellingJobRepoIdRef.current = status.repo_id;
+      setIsCancellingJob(true);
+      setJobStatus({
+        ...status,
+        current_stage: 'cancelling',
+      });
+      setInfoMessage('Cancelling ingestion job and rolling back indexed chunks...');
+    } else {
+      setIsCancellingJob(false);
+    }
+
+    if (!isMountedRef.current) {
+      return;
+    }
+    scheduleNextPoll(
+      status.repo_id,
+      isCancelling ? CANCELLING_POLL_INTERVAL_MS : POLL_INTERVAL_MS
+    );
   };
 
   const handleStatusFetchError = (err: unknown, savedRepoId?: string) => {
@@ -498,23 +865,36 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
   };
 
   const pollStatus = async (repoId: string): Promise<void> => {
-    if (!isMountedRef.current || activeJobRepoIdRef.current !== repoId || isPollingInFlightRef.current) {
+    if (
+      !isMountedRef.current ||
+      activeJobRepoIdRef.current !== repoId ||
+      isPollingInFlightRef.current
+    ) {
       return;
     }
     isPollingInFlightRef.current = true;
 
     try {
       const status = await apiClient.getIngestionStatus(repoId);
-      if (!isMountedRef.current || activeJobRepoIdRef.current !== repoId) return;
+      if (
+        !isMountedRef.current ||
+        activeJobRepoIdRef.current !== repoId
+      ) {
+        return;
+      }
 
       applyStatusResponse(status);
     } catch (err: any) {
-      if (!isMountedRef.current || activeJobRepoIdRef.current !== repoId) return;
+      if (
+        !isMountedRef.current ||
+        uploadCancelRequestedRef.current ||
+        activeJobRepoIdRef.current !== repoId
+      ) {
+        return;
+      }
       handleStatusFetchError(err);
     } finally {
-      if (activeJobRepoIdRef.current !== repoId) {
-        isPollingInFlightRef.current = false;
-      }
+      isPollingInFlightRef.current = false;
     }
   };
 
@@ -522,7 +902,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     let effectCancelled = false;
     isMountedRef.current = true;
 
-    const saved = readPersistedIngestionJob();
+    const saved = readPersistedIngestionJob(currentUserId ?? undefined);
     if (saved && activeJobRepoIdRef.current === null) {
       activeJobRepoIdRef.current = saved.repo_id;
 
@@ -556,18 +936,108 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     return () => {
       effectCancelled = true;
       isMountedRef.current = false;
+      uploadCancelRequestedRef.current = true;
+      submissionAttemptRef.current += 1;
+      activeAbortControllerRef.current?.abort();
+      activeAbortControllerRef.current = null;
       stopPolling();
     };
   }, []);
 
   useEffect(() => {
+    const nextUserId = currentUserId ?? null;
+    if (prevUserIdRef.current !== nextUserId) {
+      if (prevUserIdRef.current !== null) {
+        stopPolling();
+        clearPersistedIngestionJob();
+        uploadCancelRequestedRef.current = true;
+        submissionAttemptRef.current += 1;
+        activeAbortControllerRef.current?.abort();
+        activeAbortControllerRef.current = null;
+        uploadResumeRef.current = null;
+        completedHandledRepoIdsRef.current.clear();
+        setRepoUrl('');
+        setSelectedFolder(null);
+        setValidationError(null);
+        setLocalValidationError(null);
+        setIsUploadingFolder(false);
+        setBatchProgress(null);
+        setHasResumableUpload(false);
+        setIsLoading(false);
+        setErrorMessage(null);
+        setInfoMessage(null);
+        setConflictMessage(null);
+        setJobStatus(null);
+      }
+      prevUserIdRef.current = nextUserId;
+    }
+  }, [currentUserId]);
+
+  useEffect(() => {
+    if (!lastDeletedProject?.repoId) {
+      return;
+    }
+    const shouldClear = shouldResetAnalyzerOnProjectDelete({
+      deleted: lastDeletedProject,
+      activeJobRepoId: activeJobRepoIdRef.current,
+      jobStatusRepoId: jobStatus?.repo_id ?? null,
+      currentRepoUrl: repoUrl,
+    });
+    if (!shouldClear) {
+      return;
+    }
+
     if (
-      activeRepo?.repo_url &&
-      activeRepo.repo_url.startsWith('https://github.com/') &&
-      !isLoading &&
-      !activeJobRepoIdRef.current
+      activeJobRepoIdRef.current === lastDeletedProject.repoId ||
+      (!activeJobRepoIdRef.current && jobStatus?.repo_id === lastDeletedProject.repoId)
     ) {
-      setRepoUrl(activeRepo.repo_url);
+      uploadCancelRequestedRef.current = true;
+      submissionAttemptRef.current += 1;
+      activeAbortControllerRef.current?.abort();
+      activeAbortControllerRef.current = null;
+    }
+
+    const saved = readPersistedIngestionJob(currentUserId ?? undefined);
+    if (saved?.repo_id === lastDeletedProject.repoId) {
+      clearPersistedIngestionJob();
+    }
+
+    stopPolling();
+    completedHandledRepoIdsRef.current.delete(lastDeletedProject.repoId);
+    uploadResumeRef.current = null;
+    setHasResumableUpload(false);
+    setBatchProgress(null);
+    setIsUploadingFolder(false);
+    setIsLoading(false);
+    setErrorMessage(null);
+    setInfoMessage(null);
+    setConflictMessage(null);
+    setValidationError(null);
+    setLocalValidationError(null);
+    setJobStatus(null);
+    setRepoUrl('');
+
+    if (lastDeletedProject.wasActiveRepo || jobStatus?.repo_url?.startsWith('local://')) {
+      setSelectedFolder(null);
+      if (folderInputRef.current) {
+        folderInputRef.current.value = '';
+      }
+    }
+  }, [lastDeletedProject?.seq]);
+
+  useEffect(() => {
+    if (!isLoading && !activeJobRepoIdRef.current) {
+      if (jobStatus && activeRepo?.repo_id && jobStatus.repo_id !== activeRepo.repo_id) {
+        setJobStatus(null);
+        setErrorMessage(null);
+        setInfoMessage(null);
+        setConflictMessage(null);
+      }
+      if (activeRepo?.repo_url && activeRepo.repo_url.startsWith('https://github.com/')) {
+        setRepoUrl(activeRepo.repo_url);
+      } else if (activeRepo?.repo_url?.startsWith('local://')) {
+        setRepoUrl('');
+      }
     }
   }, [activeRepo?.repo_id, activeRepo?.repo_url]);
 
@@ -655,29 +1125,94 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
   };
 
   const handleCancelActiveWork = async () => {
+    const activeId = activeJobRepoIdRef.current;
+
+    if (activeId && cancellingJobRepoIdRef.current === activeId) {
+      return;
+    }
+
     uploadCancelRequestedRef.current = true;
-    if (isUploadingFolder) {
+    const controller = activeAbortControllerRef.current;
+    activeAbortControllerRef.current = null;
+    controller?.abort();
+
+    if (isUploadingFolder && !activeId) {
       resetPendingUploadSession();
+      stopPolling();
+      clearPersistedIngestionJob();
       setIsUploadingFolder(false);
       setIsLoading(false);
       setInfoMessage(null);
+      setConflictMessage(null);
       setErrorMessage('Folder upload cancelled before indexing completed.');
       return;
     }
-    const activeId = activeJobRepoIdRef.current;
+
     if (activeId) {
-      try {
-        await apiClient.cancelIngestion(activeId);
-      } catch {
-        // Ignore if job already finished
-      }
+      await cancelScheduledIngestionJob({
+        repoId: activeId,
+        getCancellingRepoId: () => cancellingJobRepoIdRef.current,
+        setCancellingRepoId: (id) => {
+          cancellingJobRepoIdRef.current = id;
+        },
+        clearPollTimer,
+        onMarkCancelling: (id) => {
+          setIsCancellingJob(true);
+          setConflictMessage(null);
+          setErrorMessage(null);
+          setInfoMessage('Cancelling ingestion job and rolling back indexed chunks...');
+          setJobStatus((prev) =>
+            prev && prev.repo_id === id
+              ? {
+                  ...prev,
+                  current_stage: 'cancelling',
+                  error_message:
+                    prev.error_message || 'Cancellation requested. Stopping background task...',
+                }
+              : prev
+          );
+        },
+        cancelIngestion: (repoId) => apiClient.cancelIngestion(repoId),
+        pollStatus,
+        isPollingInFlight: () => isPollingInFlightRef.current,
+        onScheduleQuickPoll: (repoId) => scheduleNextPoll(repoId, 150),
+      });
+      return;
     }
+
+    stopPolling();
+    setIsLoading(false);
+    setInfoMessage(null);
+    setConflictMessage(null);
+    setErrorMessage('Repository ingestion cancelled before scheduling completed.');
+  };
+
+  const trackScheduledJob = (repoId: string, resolvedUrl: string) => {
+    activeJobRepoIdRef.current = repoId;
+    savePersistedIngestionJob({
+      repo_id: repoId,
+      repo_url: resolvedUrl,
+      user_id: currentUserId ?? undefined,
+    });
+    setJobStatus(buildTrackingStatusSeed(repoId, resolvedUrl, 'queued'));
   };
 
   const startIngestion = async () => {
     if (!validateUrl(repoUrl) || isLoading) return;
 
     stopPolling();
+    activeAbortControllerRef.current?.abort();
+    const attemptId = ++submissionAttemptRef.current;
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
+    uploadCancelRequestedRef.current = false;
+
+    const isCancelled = () =>
+      uploadCancelRequestedRef.current ||
+      controller.signal.aborted ||
+      !isMountedRef.current ||
+      submissionAttemptRef.current !== attemptId;
+
     setIsLoading(true);
     setIsUploadingFolder(false);
     setErrorMessage(null);
@@ -688,37 +1223,50 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     const trimmedUrl = repoUrl.trim();
 
     try {
-      const scheduled = await apiClient.ingestRepository(trimmedUrl);
-      if (!isMountedRef.current) return;
+      const scheduled = await apiClient.ingestRepository(trimmedUrl, controller.signal);
+      if (activeAbortControllerRef.current === controller) {
+        activeAbortControllerRef.current = null;
+      }
 
-      completedHandledRepoIdsRef.current.delete(scheduled.repo_id);
+      if (scheduled.repo_id) {
+        completedHandledRepoIdsRef.current.delete(scheduled.repo_id);
+      }
 
-      // Backward compatibility if backend returns already completed synchronously
-      if (scheduled.status === 'completed' && scheduled.indexing_status === 'completed') {
+      await handleScheduledIngestionOutcome({
+        scheduled,
+        fallbackRepoUrl: trimmedUrl,
+        isCancelled,
+        cancelIngestion: (repoId) => apiClient.cancelIngestion(repoId),
+        onTrackJob: trackScheduledJob,
+        onSyncCompleted: (summary) => {
+          setIsLoading(false);
+          triggerIngestSuccessOnce(summary);
+        },
+        onStartPolling: pollStatus,
+      });
+    } catch (err: any) {
+      if (activeAbortControllerRef.current === controller) {
+        activeAbortControllerRef.current = null;
+      }
+      if (!isMountedRef.current || submissionAttemptRef.current !== attemptId) return;
+
+      if (isCancelled() || isAbortError(err)) {
+        stopPolling();
         clearPersistedIngestionJob();
         setIsLoading(false);
-        triggerIngestSuccessOnce(scheduled);
+        setInfoMessage(null);
+        setConflictMessage(null);
         return;
       }
 
-      activeJobRepoIdRef.current = scheduled.repo_id;
-      savePersistedIngestionJob({
-        repo_id: scheduled.repo_id,
-        repo_url: scheduled.repo_url || trimmedUrl,
-      });
-      setJobStatus(buildTrackingStatusSeed(scheduled.repo_id, scheduled.repo_url || trimmedUrl, 'queued'));
-
-      await pollStatus(scheduled.repo_id);
-    } catch (err: any) {
-      if (!isMountedRef.current) return;
-
       if (isConflictApiError(err)) {
         const existingRepoId = extractConflictRepoId(err.detail || err.message);
-        if (existingRepoId) {
+        if (existingRepoId && !isCancelled()) {
           activeJobRepoIdRef.current = existingRepoId;
           savePersistedIngestionJob({
             repo_id: existingRepoId,
             repo_url: trimmedUrl,
+            user_id: currentUserId ?? undefined,
           });
           setErrorMessage(null);
           setConflictMessage(null);
@@ -755,16 +1303,20 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
   const uploadBatchWithRetry = async (
     sessionId: string,
     batchIndex: number,
-    batchItems: LocalUploadFileItem[]
+    batchItems: LocalUploadFileItem[],
+    signal: AbortSignal
   ) => {
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      if (uploadCancelRequestedRef.current || !isMountedRef.current) {
-        throw new Error('Folder upload cancelled.');
+      if (signal.aborted || uploadCancelRequestedRef.current || !isMountedRef.current) {
+        throw createAbortError('Folder upload cancelled.');
       }
       try {
-        return await apiClient.uploadFolderBatch(sessionId, batchIndex, batchItems);
+        return await apiClient.uploadFolderBatch(sessionId, batchIndex, batchItems, signal);
       } catch (err: any) {
+        if (signal.aborted || uploadCancelRequestedRef.current || isAbortError(err)) {
+          throw isAbortError(err) ? err : createAbortError('Folder upload cancelled.');
+        }
         const isClientValidationErr =
           err instanceof ApiError &&
           typeof err.statusCode === 'number' &&
@@ -775,7 +1327,21 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
         if (isClientValidationErr || attempt >= maxAttempts) {
           throw err;
         }
-        await new Promise((resolve) => window.setTimeout(resolve, 400 * attempt));
+        await new Promise<void>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(createAbortError('Folder upload cancelled.'));
+            return;
+          }
+          const timer = window.setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, 400 * attempt);
+          const onAbort = () => {
+            window.clearTimeout(timer);
+            reject(createAbortError('Folder upload cancelled.'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
       }
     }
     throw new Error('Upload batch failed after retries.');
@@ -787,7 +1353,18 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     }
 
     stopPolling();
+    activeAbortControllerRef.current?.abort();
+    const attemptId = ++submissionAttemptRef.current;
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
     uploadCancelRequestedRef.current = false;
+
+    const isCancelled = () =>
+      uploadCancelRequestedRef.current ||
+      controller.signal.aborted ||
+      !isMountedRef.current ||
+      submissionAttemptRef.current !== attemptId;
+
     setIsLoading(true);
     setIsUploadingFolder(true);
     setErrorMessage(null);
@@ -796,126 +1373,80 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     setJobStatus(null);
 
     try {
-      let scheduled: IngestionSummary;
-      const folderKey = `${selectedFolder.folderName}:${selectedFolder.items.length}:${selectedFolder.totalBytes}`;
-      const resumeState =
-        uploadResumeRef.current && uploadResumeRef.current.folderKey === folderKey
-          ? uploadResumeRef.current
-          : null;
-
-      const useSingleRequest =
-        !resumeState &&
-        selectedFolder.items.length <= SINGLE_REQUEST_MAX_FILES &&
-        selectedFolder.totalBytes <= SINGLE_REQUEST_MAX_BYTES;
-
-      if (useSingleRequest) {
-        setBatchProgress(null);
-        scheduled = await apiClient.ingestLocalFolder(
-          selectedFolder.items,
-          selectedFolder.folderName
-        );
-      } else {
-        let activeResume = resumeState;
-        if (!activeResume) {
-          const session = await apiClient.createUploadSession({
-            folder_name: selectedFolder.folderName,
-            total_files: selectedFolder.items.length,
-            total_bytes: selectedFolder.totalBytes,
-          });
-          if (!isMountedRef.current || uploadCancelRequestedRef.current) {
-            void apiClient.cancelUploadSession(session.session_id).catch(() => { });
-            return;
+      await executeLocalFolderUpload({
+        folderName: selectedFolder.folderName,
+        items: selectedFolder.items,
+        totalBytes: selectedFolder.totalBytes,
+        existingResumeState: uploadResumeRef.current,
+        signal: controller.signal,
+        isCancelled,
+        ingestLocalFolder: (items, folderName, signal) =>
+          apiClient.ingestLocalFolder(items, folderName, signal),
+        createUploadSession: (payload, signal) => apiClient.createUploadSession(payload, signal),
+        uploadBatchWithRetry,
+        finalizeUploadSession: (sessionId, signal) =>
+          apiClient.finalizeUploadSession(sessionId, signal),
+        cancelUploadSession: (sessionId) => apiClient.cancelUploadSession(sessionId),
+        cancelIngestion: (repoId) => apiClient.cancelIngestion(repoId),
+        onResumeStateChange: (state) => {
+          if (submissionAttemptRef.current === attemptId) {
+            uploadResumeRef.current = state;
           }
-          const batches = partitionUploadBatches(
-            selectedFolder.items,
-            session.max_batch_files,
-            session.max_batch_bytes
-          );
-          activeResume = {
-            sessionId: session.session_id,
-            folderKey,
-            batches,
-            nextBatchIndex: 0,
-            uploadedFiles: 0,
-            uploadedBytes: 0,
-            totalFiles: selectedFolder.items.length,
-            totalBytes: selectedFolder.totalBytes,
-          };
-          uploadResumeRef.current = activeResume;
-        }
-
-        const totalBatches = activeResume.batches.length;
-        for (let idx = activeResume.nextBatchIndex; idx < totalBatches; idx += 1) {
-          if (uploadCancelRequestedRef.current || !isMountedRef.current) {
-            return;
+        },
+        onHasResumableChange: (hasResumable) => {
+          if (isMountedRef.current && submissionAttemptRef.current === attemptId) {
+            setHasResumableUpload(hasResumable);
           }
-          setBatchProgress({
-            sessionId: activeResume.sessionId,
-            currentBatch: idx + 1,
-            totalBatches,
-            uploadedFiles: activeResume.uploadedFiles,
-            totalFiles: activeResume.totalFiles,
-            uploadedBytes: activeResume.uploadedBytes,
-            totalBytes: activeResume.totalBytes,
-          });
-
-          const batchItems = activeResume.batches[idx];
-          await uploadBatchWithRetry(activeResume.sessionId, idx, batchItems);
-          if (uploadCancelRequestedRef.current || !isMountedRef.current) {
-            return;
+        },
+        onBatchProgress: (progress) => {
+          if (isMountedRef.current && submissionAttemptRef.current === attemptId) {
+            setBatchProgress(progress);
           }
-
-          const batchBytes = batchItems.reduce((sum, item) => sum + (item.file.size || 0), 0);
-          activeResume.nextBatchIndex = idx + 1;
-          activeResume.uploadedFiles += batchItems.length;
-          activeResume.uploadedBytes += batchBytes;
-          setHasResumableUpload(idx + 1 < totalBatches);
-          setBatchProgress({
-            sessionId: activeResume.sessionId,
-            currentBatch: idx + 1,
-            totalBatches,
-            uploadedFiles: activeResume.uploadedFiles,
-            totalFiles: activeResume.totalFiles,
-            uploadedBytes: activeResume.uploadedBytes,
-            totalBytes: activeResume.totalBytes,
-          });
-        }
-
-        scheduled = await apiClient.finalizeUploadSession(activeResume.sessionId);
-        uploadResumeRef.current = null;
-        setHasResumableUpload(false);
-        setBatchProgress(null);
-      }
-
-      if (!isMountedRef.current) return;
-
-      setIsUploadingFolder(false);
-      completedHandledRepoIdsRef.current.delete(scheduled.repo_id);
-
-      const resolvedLocalUrl = scheduled.repo_url || `local://${selectedFolder.folderName}`;
-      if (scheduled.status === 'completed' && scheduled.indexing_status === 'completed') {
-        clearPersistedIngestionJob();
-        setIsLoading(false);
-        triggerIngestSuccessOnce(scheduled);
-        return;
-      }
-
-      activeJobRepoIdRef.current = scheduled.repo_id;
-      savePersistedIngestionJob({
-        repo_id: scheduled.repo_id,
-        repo_url: resolvedLocalUrl,
+        },
+        onUploadingDone: () => {
+          if (isMountedRef.current && submissionAttemptRef.current === attemptId) {
+            setIsUploadingFolder(false);
+          }
+        },
+        onTrackJob: (repoId, resolvedLocalUrl) => {
+          if (isCancelled()) return;
+          completedHandledRepoIdsRef.current.delete(repoId);
+          trackScheduledJob(repoId, resolvedLocalUrl);
+        },
+        onSyncCompleted: (summary) => {
+          if (isCancelled()) return;
+          if (summary.repo_id) {
+            completedHandledRepoIdsRef.current.delete(summary.repo_id);
+          }
+          setIsLoading(false);
+          triggerIngestSuccessOnce(summary);
+        },
+        onStartPolling: pollStatus,
       });
-      setJobStatus(buildTrackingStatusSeed(scheduled.repo_id, resolvedLocalUrl, 'queued'));
-
-      await pollStatus(scheduled.repo_id);
+      if (activeAbortControllerRef.current === controller) {
+        activeAbortControllerRef.current = null;
+      }
     } catch (err: any) {
-      if (!isMountedRef.current) return;
+      if (activeAbortControllerRef.current === controller) {
+        activeAbortControllerRef.current = null;
+      }
+      if (!isMountedRef.current || submissionAttemptRef.current !== attemptId) return;
 
       stopPolling();
       setIsUploadingFolder(false);
       setIsLoading(false);
       setInfoMessage(null);
       setConflictMessage(null);
+
+      if (isCancelled() || isAbortError(err)) {
+        clearPersistedIngestionJob();
+        uploadResumeRef.current = null;
+        setHasResumableUpload(false);
+        setBatchProgress(null);
+        setErrorMessage('Folder upload cancelled before indexing completed.');
+        return;
+      }
+
       const canResume = Boolean(uploadResumeRef.current);
       setHasResumableUpload(canResume);
       if (err instanceof ApiError) {
@@ -944,6 +1475,9 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     }
   };
 
+  const isCancelledStage = jobStatus?.current_stage === 'cancelled';
+  const isCancellingStage =
+    isCancellingJob || jobStatus?.current_stage === 'cancelling';
   const isFailed = jobStatus?.status === 'failed' || Boolean(errorMessage);
   const isLocalPipeline =
     isUploadingFolder ||
@@ -1039,7 +1573,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                   {isLoading ? (
                     <>
                       <Loader2 size={16} className="animate-spin" />
-                      Processing Pipeline...
+                      {isCancellingStage ? 'Cancelling Pipeline...' : 'Processing Pipeline...'}
                     </>
                   ) : (
                     <>
@@ -1168,7 +1702,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                     ) : isLoading ? (
                       <>
                         <Loader2 size={16} className="animate-spin" />
-                        Processing Pipeline...
+                        {isCancellingStage ? 'Cancelling Pipeline...' : 'Processing Pipeline...'}
                       </>
                     ) : (
                       <>
@@ -1222,9 +1756,13 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                         ? 'Uploading & Validating Folder Files...'
                         : jobStatus?.status === 'completed'
                           ? 'Repository Ingestion & Indexing Complete'
-                          : isFailed
-                            ? 'Pipeline Interrupted'
-                            : `Active Stage: ${(jobStatus?.current_stage || 'queued').toUpperCase()}`}
+                          : isCancelledStage
+                            ? 'Repository Ingestion Cancelled'
+                            : isFailed
+                              ? 'Pipeline Interrupted'
+                              : isCancellingStage
+                                ? 'Cancelling Ingestion Job...'
+                                : `Active Stage: ${(jobStatus?.current_stage || 'queued').toUpperCase()}`}
                   </div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
                     {isUploadingFolder && batchProgress ? (
@@ -1254,9 +1792,14 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                     className="btn btn-secondary"
                     style={{ padding: '4px 10px', fontSize: '0.75rem' }}
                     onClick={() => void handleCancelActiveWork()}
+                    disabled={isCancellingStage}
                   >
-                    <X size={13} />
-                    Cancel
+                    {isCancellingStage ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <X size={13} />
+                    )}
+                    {isCancellingStage ? 'Cancelling...' : 'Cancel'}
                   </button>
                 )}
                 <div
@@ -1288,13 +1831,13 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                 className="pipeline-progress-fill"
                 style={{
                   width: `${isUploadingFolder && batchProgress
-                      ? Math.min(
-                        100,
-                        Math.round(
-                          (batchProgress.uploadedFiles / Math.max(1, batchProgress.totalFiles)) * 100
-                        )
+                    ? Math.min(
+                      100,
+                      Math.round(
+                        (batchProgress.uploadedFiles / Math.max(1, batchProgress.totalFiles)) * 100
                       )
-                      : Math.min(100, Math.max(0, jobStatus?.progress_percentage ?? 0))
+                    )
+                    : Math.min(100, Math.max(0, jobStatus?.progress_percentage ?? 0))
                     }%`,
                   background:
                     jobStatus?.status === 'completed'
@@ -1377,7 +1920,9 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: 1 }}>
               <Info size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
               <div>
-                <div style={{ fontWeight: 600 }}>Ingestion Already In Progress</div>
+                <div style={{ fontWeight: 600 }}>
+                  {isCancellingStage ? 'Cancelling Ingestion Job' : 'Ingestion Already In Progress'}
+                </div>
                 <div style={{ color: 'var(--text-primary)', marginTop: '2px', fontSize: '0.78rem' }}>
                   {infoMessage}
                 </div>
@@ -1407,7 +1952,11 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: 1 }}>
               <AlertCircle size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
               <div>
-                <div style={{ fontWeight: 600 }}>Repository Ingestion Failed</div>
+                <div style={{ fontWeight: 600 }}>
+                  {isCancelledStage || errorMessage.toLowerCase().includes('cancelled')
+                    ? 'Repository Ingestion Cancelled'
+                    : 'Repository Ingestion Failed'}
+                </div>
                 <div style={{ color: 'var(--text-primary)', marginTop: '2px', fontSize: '0.78rem' }}>
                   {errorMessage}
                 </div>
@@ -1443,10 +1992,10 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
             </div>
             <span
               className={`status-badge ${activeRepo.indexing_status === 'completed'
-                  ? 'success'
-                  : activeRepo.indexing_status === 'failed'
-                    ? 'danger'
-                    : 'warning'
+                ? 'success'
+                : activeRepo.indexing_status === 'failed'
+                  ? 'danger'
+                  : 'warning'
                 }`}
             >
               <span className="status-dot"></span>

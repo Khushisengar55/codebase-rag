@@ -64,6 +64,27 @@ export function parseAuthRouteFromUrl(search: string, pathname: string = '/'): P
   return { mode, token: rawToken };
 }
 
+export async function executePasswordResetAndInvalidateSession(params: {
+  token: string;
+  newPassword: string;
+  resetPasswordFn: (payload: { token: string; new_password: string }) => Promise<{ message: string }>;
+  invalidateSession: (notice?: string) => void;
+  clearUrlParams?: () => void;
+  onResetCompleted?: () => void;
+  onModeChange: (nextMode: AuthViewMode) => void;
+}): Promise<void> {
+  const res = await params.resetPasswordFn({
+    token: params.token.trim(),
+    new_password: params.newPassword,
+  });
+  params.clearUrlParams?.();
+  params.invalidateSession(
+    res.message || 'Your password has been reset successfully. Please sign in with your new password.'
+  );
+  params.onResetCompleted?.();
+  params.onModeChange('login');
+}
+
 export function clearAuthQueryParamsFromUrl(): void {
   if (typeof window === 'undefined' || !window.history?.replaceState) return;
   const cleanPath =
@@ -189,7 +210,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
     sessionNotice,
     retrySessionVerification,
     clearSessionNotice,
-    setSessionNotice,
   } = useAuth();
 
   // Shared prefill email across auth views (e.g., duplicate signup -> login)
@@ -406,19 +426,18 @@ export const AuthView: React.FC<AuthViewProps> = ({
     setIsSubmittingReset(true);
 
     try {
-      const res = await apiClient.resetPassword({
-        token: resetToken.trim(),
-        new_password: resetPassword,
+      await executePasswordResetAndInvalidateSession({
+        token: resetToken,
+        newPassword: resetPassword,
+        resetPasswordFn: (payload) => apiClient.resetPassword(payload),
+        invalidateSession: logout,
+        clearUrlParams: clearAuthQueryParamsFromUrl,
+        onResetCompleted,
+        onModeChange,
       });
-      clearAuthQueryParamsFromUrl();
       setResetPassword('');
       setResetConfirm('');
       setResetToken('');
-      onResetCompleted?.();
-      setSessionNotice(
-        res.message || 'Your password has been reset successfully. Please sign in with your new password.'
-      );
-      onModeChange('login');
     } catch (err: unknown) {
       setResetApiError(
         err instanceof ApiError

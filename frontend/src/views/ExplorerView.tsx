@@ -16,6 +16,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import {
+  ExplorerFocusSection,
   IngestionSummary,
   Citation,
   RepoGraphResponse,
@@ -32,6 +33,43 @@ interface ExplorerViewProps {
   activeRepo: IngestionSummary | null;
   selectedCitation: Citation | null;
   onSelectCitation?: (citation: Citation) => void;
+  focusSection?: ExplorerFocusSection;
+  focusRequestId?: number;
+}
+
+export interface ExplorerSectionRefs {
+  source?: HTMLElement | null;
+  graph?: HTMLElement | null;
+  impact?: HTMLElement | null;
+  review?: HTMLElement | null;
+}
+
+/**
+ * Scroll the requested Explorer section cleanly into view without scrolling to page top
+ * when targeting Dependency Graph, Change Impact, or AI Code Review.
+ */
+export function scrollExplorerSectionIntoView(
+  focusSection: ExplorerFocusSection,
+  refs: ExplorerSectionRefs
+): HTMLElement | null {
+  let target: HTMLElement | null = null;
+  switch (focusSection) {
+    case 'graph':
+      target = refs.graph ?? null;
+      break;
+    case 'impact':
+      target = refs.impact ?? null;
+      break;
+    case 'review':
+      target = refs.review ?? null;
+      break;
+    case 'explorer':
+    default:
+      target = refs.source ?? null;
+      break;
+  }
+  target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  return target;
 }
 
 const MAX_SVG_NODES = 32;
@@ -71,6 +109,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   activeRepo,
   selectedCitation,
   onSelectCitation,
+  focusSection = 'explorer',
+  focusRequestId = 0,
 }) => {
   const [graph, setGraph] = useState<RepoGraphResponse | null>(null);
   const [isLoadingGraph, setIsLoadingGraph] = useState(false);
@@ -79,6 +119,25 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [nodeFilter, setNodeFilter] = useState<'all' | 'file' | 'external'>('all');
   const activeRepoIdRef = useRef<string | null>(null);
   const isMountedRef = useRef(true);
+  const sourceSectionRef = useRef<HTMLDivElement | null>(null);
+  const graphSectionRef = useRef<HTMLDivElement | null>(null);
+  const impactSectionRef = useRef<HTMLDivElement | null>(null);
+  const reviewSectionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (focusRequestId <= 0 && focusSection === 'explorer') {
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      scrollExplorerSectionIntoView(focusSection, {
+        source: sourceSectionRef.current,
+        graph: graphSectionRef.current,
+        impact: impactSectionRef.current,
+        review: reviewSectionRef.current,
+      });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [focusSection, focusRequestId]);
 
   // Change Impact Analysis state
   const [impactTargetFile, setImpactTargetFile] = useState('');
@@ -376,7 +435,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   }, [graph]);
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-      <div className="card">
+      <div
+        id="explorer-source-section"
+        ref={sourceSectionRef}
+        className="card"
+        style={{
+          borderColor: focusSection === 'explorer' && focusRequestId > 0 ? 'var(--border-cyan)' : undefined,
+        }}
+      >
         <div className="card-header">
           <div>
             <div className="card-title">
@@ -539,7 +605,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       </div>
 
       {/* Static Dependency Graph Section */}
-      <div className="card">
+      <div
+        id="explorer-graph-section"
+        ref={graphSectionRef}
+        className="card"
+        style={{
+          borderColor: focusSection === 'graph' ? 'var(--border-cyan)' : undefined,
+        }}
+      >
         <div className="card-header">
           <div>
             <div className="card-title">
@@ -919,7 +992,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       </div>
 
       {/* Change Impact Analysis Section */}
-      <div className="card">
+      <div
+        id="explorer-impact-section"
+        ref={impactSectionRef}
+        className="card"
+        style={{
+          borderColor: focusSection === 'impact' ? 'var(--border-cyan)' : undefined,
+        }}
+      >
         <div className="card-header">
           <div>
             <div className="card-title">
@@ -1274,7 +1354,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       </div>
 
       {/* AI Code Review Section */}
-      <div className="card">
+      <div
+        id="explorer-review-section"
+        ref={reviewSectionRef}
+        className="card"
+        style={{
+          borderColor: focusSection === 'review' ? 'var(--border-cyan)' : undefined,
+        }}
+      >
         <div className="card-header">
           <div>
             <div className="card-title">
@@ -1477,15 +1564,23 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                         fontSize: '0.8rem',
                         color: 'var(--accent-amber)',
                         display: 'flex',
-                        alignItems: 'center',
+                        alignItems: 'flex-start',
                         gap: '8px',
                       }}
                     >
-                      <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+                      <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
                       <span>
                         Partial coverage ({reviewResult.review_scope.replace('_', ' ')}): analyzed{' '}
-                        {reviewResult.analyzed_files.length} file(s) (
-                        {reviewResult.execution_metadata.chunks_analyzed ?? 'N/A'} chunks) within retrieval limits.
+                        {reviewResult.analyzed_files.length}
+                        {reviewResult.review_scope === 'partial_repository' &&
+                        reviewResult.execution_metadata.total_repo_files
+                          ? ` of ${reviewResult.execution_metadata.total_repo_files}`
+                          : ''}{' '}
+                        file(s) ({reviewResult.execution_metadata.chunks_analyzed ?? 'N/A'} chunks
+                        {reviewResult.execution_metadata.batches_executed
+                          ? ` across ${reviewResult.execution_metadata.batches_executed} batch(es)`
+                          : ''}
+                        ) within AI provider limits.
                       </span>
                     </div>
                   )}
@@ -1525,8 +1620,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     </div>
                   )}
 
-                {/* Insufficient Evidence or Empty Findings */}
-                {reviewResult.insufficient_evidence ? (
+                {/* Insufficient / Partial Coverage Notice */}
+                {reviewResult.insufficient_evidence && (
                   <div
                     style={{
                       background: 'var(--bg-tertiary)',
@@ -1537,9 +1632,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                       color: 'var(--accent-amber)',
                     }}
                   >
-                    Insufficient verified evidence to produce grounded code review findings for the selected scope.
+                    {reviewResult.findings.length > 0
+                      ? 'Partial review warning: most analysis batches did not return usable structured output. Displaying only verified findings from completed batches.'
+                      : 'Insufficient verified evidence to produce grounded code review findings for the selected scope.'}
                   </div>
-                ) : reviewResult.findings.length === 0 ? (
+                )}
+
+                {!reviewResult.insufficient_evidence && reviewResult.findings.length === 0 && (
                   <div
                     style={{
                       background: 'var(--bg-tertiary)',
@@ -1552,7 +1651,9 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   >
                     No verified issues were identified across the {reviewResult.analyzed_files.length} analyzed file(s).
                   </div>
-                ) : (
+                )}
+
+                {reviewResult.findings.length > 0 && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                     {[...reviewResult.findings]
                       .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity])

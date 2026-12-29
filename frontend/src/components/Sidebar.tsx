@@ -12,8 +12,19 @@ import {
   X,
   User as UserIcon,
   LogOut,
+  FolderGit2,
+  RefreshCw,
 } from 'lucide-react';
-import { IngestionSummary, UserProfile } from '../types';
+import {
+  IngestionStatusResponse,
+  IngestionSummary,
+  SavedProject,
+  UserProfile,
+} from '../types';
+import {
+  deriveSidebarWorkspaceStatus,
+  formatSavedProjectLabel,
+} from '../utils/workspace';
 
 export type SidebarNavId =
   | 'dashboard'
@@ -29,23 +40,43 @@ interface SidebarProps {
   activeNav: SidebarNavId;
   onSelectNav: (nav: SidebarNavId) => void;
   activeRepo: IngestionSummary | null;
+  activeIngestionJob?: IngestionStatusResponse | null;
+  preferSavedRepoStatus?: boolean;
   backendHealthy: boolean | null;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   user?: UserProfile | null;
   onLogout?: () => void;
+  savedProjects?: SavedProject[];
+  isLoadingProjects?: boolean;
+  projectsError?: string | null;
+  onSelectProject?: (project: SavedProject) => void;
+  onRefreshProjects?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
   activeNav,
   onSelectNav,
   activeRepo,
+  activeIngestionJob = null,
+  preferSavedRepoStatus = false,
   backendHealthy,
   mobileOpen,
   onCloseMobile,
   user,
   onLogout,
+  savedProjects = [],
+  isLoadingProjects = false,
+  projectsError = null,
+  onSelectProject,
+  onRefreshProjects,
 }) => {
+  const workspaceStatus = deriveSidebarWorkspaceStatus(
+    activeRepo,
+    activeIngestionJob,
+    preferSavedRepoStatus
+  );
+
   const navItems: {
     id: SidebarNavId;
     label: string;
@@ -141,22 +172,84 @@ export const Sidebar: React.FC<SidebarProps> = ({
             Intelligence
           </div>
           {intelligenceItems.map(renderNavButton)}
+
+          <div className="sidebar-section-label sidebar-section-divider sidebar-section-header-row">
+            <span>Saved Projects ({savedProjects.length})</span>
+            {onRefreshProjects && (
+              <button
+                type="button"
+                className="sidebar-icon-btn"
+                onClick={onRefreshProjects}
+                disabled={isLoadingProjects}
+                aria-label="Refresh saved projects"
+                title="Refresh saved projects"
+              >
+                <RefreshCw size={12} className={isLoadingProjects ? 'animate-spin' : ''} />
+              </button>
+            )}
+          </div>
+
+          <div className="sidebar-projects-list" aria-label="Saved projects">
+            {isLoadingProjects && savedProjects.length === 0 ? (
+              <div className="sidebar-project-empty">Loading saved projects...</div>
+            ) : projectsError ? (
+              <div className="sidebar-project-empty" style={{ color: 'var(--accent-rose)' }}>
+                {projectsError}
+              </div>
+            ) : savedProjects.length === 0 ? (
+              <div className="sidebar-project-empty">
+                No saved projects yet.
+              </div>
+            ) : (
+              savedProjects.map((project) => {
+                const isActive = activeRepo?.repo_id === project.repo_id;
+                return (
+                  <button
+                    key={project.repo_id}
+                    type="button"
+                    className={`sidebar-project-item ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      onSelectProject?.(project);
+                      onCloseMobile();
+                    }}
+                    title={`${project.repo_url} (${project.repo_id})`}
+                  >
+                    <FolderGit2
+                      size={14}
+                      color={isActive ? 'var(--accent-cyan)' : 'var(--text-muted)'}
+                      style={{ flexShrink: 0 }}
+                    />
+                    <span className="sidebar-project-name">
+                      {formatSavedProjectLabel(project)}
+                    </span>
+                    <span className="sidebar-project-meta">
+                      {project.indexing_status === 'completed'
+                        ? `${project.indexed_chunks}`
+                        : project.indexing_status}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
         </nav>
 
         <div className="sidebar-footer">
           <div className="repo-pill sidebar-workspace-pill">
             <div className="repo-pill-label">Active Workspace</div>
-            <div className="repo-pill-value" title={activeRepo?.repo_url}>
-              {activeRepo ? activeRepo.repo_url.replace('https://github.com/', '') : 'No Repository Selected'}
+            <div className="repo-pill-value" title={workspaceStatus?.repoUrl}>
+              {workspaceStatus
+                ? workspaceStatus.repoUrl.replace('https://github.com/', '')
+                : 'No Repository Selected'}
             </div>
-            {activeRepo && (
+            {workspaceStatus && (
               <div className="sidebar-workspace-meta" style={{ marginTop: '6px', display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-                <span className="badge badge-success" style={{ fontSize: '0.65rem' }}>
+                <span className={`badge ${workspaceStatus.badgeClass}`} style={{ fontSize: '0.65rem' }}>
                   <span className="status-dot"></span>
-                  {activeRepo.indexed_chunks} chunks
+                  {workspaceStatus.label}
                 </span>
                 <span style={{ fontSize: '0.65rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-                  {activeRepo.repo_id.substring(0, 8)}
+                  {workspaceStatus.repoId.substring(0, 8)}
                 </span>
               </div>
             )}

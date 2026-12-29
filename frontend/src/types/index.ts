@@ -1,5 +1,7 @@
 export type NavTab = 'dashboard' | 'analyzer' | 'chat' | 'explorer';
 
+export type ExplorerFocusSection = 'explorer' | 'graph' | 'impact' | 'review';
+
 export interface IngestionSummary {
   repo_id: string;
   repo_url: string;
@@ -78,6 +80,8 @@ export type IngestionStage =
   | 'parsing'
   | 'embedding'
   | 'indexing'
+  | 'cancelling'
+  | 'cancelled'
   | 'completed'
   | 'failed';
 
@@ -116,6 +120,7 @@ export interface ChatRequest {
   question: string;
   top_k?: number;
   search_mode?: SearchMode;
+  session_id?: string;
 }
 
 export type EvidenceScope = 'project_level' | 'partial' | 'insufficient';
@@ -130,6 +135,7 @@ export interface ChatResponse {
   retrieval_passes?: number;
   context_tokens_used?: number;
   repo_id: string;
+  session_id?: string | null;
 }
 
 export interface ChatMessage {
@@ -146,6 +152,7 @@ export interface ChatMessage {
   searchMode?: SearchMode;
   failedQuestion?: string;
   isError?: boolean;
+  localState?: 'pending' | 'error';
 }
 
 export interface HealthResponse {
@@ -512,4 +519,99 @@ export interface ResetPasswordPayload {
 
 export interface MessageResponse {
   message: string;
+}
+
+export interface LegacyRepoClaimPayload {
+  display_name?: string | null;
+  repo_url?: string | null;
+}
+
+export interface LegacyRepoClaimResponse {
+  repo_id: string;
+  repo_url: string;
+  source_mode: string;
+  display_name: string;
+  files_processed: number;
+  total_chunks: number;
+  indexed_chunks: number;
+  language_counts: Record<string, number>;
+  indexing_status: string;
+  claimed_at: string;
+}
+
+// ---------------------------------------------------------------------------
+// Saved Projects & Persistent Chat History (Phase 3)
+// ---------------------------------------------------------------------------
+
+export interface SavedProject {
+  id: string;
+  repo_id: string;
+  repo_url: string;
+  source_mode: string;
+  display_name: string;
+  total_files_discovered: number;
+  supported_files: number;
+  ignored_files: number;
+  files_processed: number;
+  total_chunks: number;
+  indexed_chunks: number;
+  language_counts: Record<string, number>;
+  indexing_status: string;
+  chat_sessions_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SavedProjectListResponse {
+  projects: SavedProject[];
+  total: number;
+}
+
+export interface ProjectDeleteResponse {
+  deleted: boolean;
+  repo_id: string;
+  deleted_vectors: number;
+  deleted_chat_sessions: number;
+  message: string;
+}
+
+export interface ChatSession {
+  id: string;
+  repo_id: string;
+  title: string;
+  message_count: number;
+  last_message_preview?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatSessionListResponse {
+  sessions: ChatSession[];
+  total: number;
+}
+
+export interface ChatSessionMessage {
+  id: string;
+  session_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations: Citation[];
+  search_mode?: SearchMode | null;
+  retrieved_chunks_count?: number | null;
+  distinct_files_count?: number | null;
+  retrieval_passes?: number | null;
+  evidence_scope?: EvidenceScope | null;
+  query_intent?: string | null;
+  is_error: boolean;
+  created_at: string;
+}
+
+export interface ChatSessionDetailResponse {
+  session: ChatSession;
+  messages: ChatSessionMessage[];
+}
+
+export interface ChatSessionDeleteResponse {
+  deleted: boolean;
+  session_id: string;
 }
