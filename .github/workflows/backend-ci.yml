@@ -20,9 +20,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: codebase_rag_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d codebase_rag_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     env:
       PYTHONUNBUFFERED: "1"
       GROQ_API_KEY: ""
+      DATABASE_URL: ""
+      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/codebase_rag_test
       CHROMA_PERSIST_DIR: ./chroma_db
       EVAL_TELEMETRY_PATH: /tmp/eval-telemetry.jsonl
       HF_HOME: /tmp/huggingface

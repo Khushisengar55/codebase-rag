@@ -16,6 +16,7 @@ Features
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 from pathlib import Path
 from typing import Any, Sequence
@@ -30,6 +31,13 @@ from app.schemas import CodeChunk, RetrievedChunk
 logger = logging.getLogger(__name__)
 
 DEFAULT_UPSERT_BATCH_SIZE: int = 100
+DEFAULT_DELETE_BATCH_SIZE: int = 500
+
+
+def _is_too_many_sql_variables_error(exc: Exception) -> bool:
+    """Return True if an exception is caused by SQLite's bind-variable limit."""
+    message = str(exc).lower()
+    return "too many sql variables" in message or "sql variables" in message
 
 
 class ChromaVectorStore:
@@ -213,19 +221,97 @@ class ChromaVectorStore:
 
         return retrieved
 
+    def _get_repo_chunk_id_batch(self, repo_id: str, limit: int) -> list[str]:
+        """Fetch up to `limit` chunk IDs for `repo_id` without pulling documents or metadata."""
+        try:
+            batch = self._collection.get(
+                where={"repo_id": repo_id},
+                limit=limit,
+                include=[],
+            )
+        except TypeError:
+            batch = self._collection.get(where={"repo_id": repo_id})
+        return list(batch.get("ids") or [])
+
+    def _delete_ids_with_adaptive_batching(self, ids: list[str]) -> None:
+        """Delete chunk IDs, splitting batches if SQLite bind-variable limits are hit."""
+        if not ids:
+            return
+        try:
+            self._collection.delete(ids=ids)
+        except Exception as exc:
+            if len(ids) > 1 and _is_too_many_sql_variables_error(exc):
+                mid = len(ids) // 2
+                self._delete_ids_with_adaptive_batching(ids[:mid])
+                self._delete_ids_with_adaptive_batching(ids[mid:])
+                return
+            raise
+
+    def _delete_repo_in_batches(
+        self,
+        repo_id: str,
+        batch_size: int = DEFAULT_DELETE_BATCH_SIZE,
+    ) -> int:
+        """Delete all chunks for `repo_id` using bounded ID batches."""
+        effective_batch_size = max(1, int(batch_size))
+        deleted_total = 0
+        previous_batch_ids: set[str] = set()
+
+        while True:
+            ids = self._get_repo_chunk_id_batch(repo_id, effective_batch_size)
+            if not ids:
+                break
+
+            batch_id_set = set(ids)
+            if previous_batch_ids and batch_id_set.issubset(previous_batch_ids):
+                raise RuntimeError(
+                    f"Aborted batched deletion for repository '{repo_id}': collection did not advance."
+                )
+
+            for offset in range(0, len(ids), effective_batch_size):
+                id_slice = ids[offset : offset + effective_batch_size]
+                self._delete_ids_with_adaptive_batching(id_slice)
+                deleted_total += len(id_slice)
+
+            previous_batch_ids = batch_id_set
+
+        return deleted_total
+
     def delete_repo(self, repo_id: str) -> int:
         """Delete all indexed chunks for a specific repository.
 
-        Returns the number of chunks removed.
+        Prefers single-call repo-filtered deletion when supported by ChromaDB and
+        falls back to bounded batch ID deletion if needed to avoid SQLite's
+        bind-variable limit. Returns the number of chunks removed.
         """
-        existing = self._collection.get(where={"repo_id": repo_id})
-        ids = existing.get("ids", [])
-        if ids:
-            self._collection.delete(ids=ids)
-            self._bump_repo_version(repo_id)
-            return len(ids)
+        deleted_count = 0
+        before_total: int | None = None
+        try:
+            before_total = self._collection.count()
+            if before_total == 0:
+                self._bump_repo_version(repo_id)
+                return 0
+            result = self._collection.delete(where={"repo_id": repo_id})
+            if isinstance(result, Mapping) and "deleted" in result and result["deleted"] is not None:
+                deleted_count = int(result["deleted"])
+            else:
+                after_total = self._collection.count()
+                deleted_count = max(0, before_total - after_total)
+        except Exception as exc:
+            if not (
+                isinstance(exc, (TypeError, NotImplementedError, ValueError))
+                or _is_too_many_sql_variables_error(exc)
+            ):
+                raise
+            logger.debug(
+                "Falling back to bounded batch deletion for repo_id=%s (%s)",
+                repo_id,
+                exc,
+            )
+            deleted_count = self._delete_repo_in_batches(repo_id)
+
         self._bump_repo_version(repo_id)
-        return 0
+        return deleted_count
 
     def get_existing_chunk_ids(self, repo_id: str) -> set[str]:
         """Return the set of chunk IDs already present in the collection for a repository."""

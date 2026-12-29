@@ -21,7 +21,7 @@ import pytest
 
 from app.schemas import CodeChunk, ProcessedFile, RetrievedChunk
 from app.services.embeddings import LocalEmbeddingService
-from app.services.vector_store import ChromaVectorStore
+from app.services.vector_store import ChromaVectorStore, DEFAULT_DELETE_BATCH_SIZE
 from app.services.pipeline import index_repository_files, search_codebase
 
 
@@ -255,6 +255,105 @@ class TestRepositoryIsolationAndDeletion:
         # Repo B is intact
         assert store.count("repo_B") == 1
         assert len(store.query([0.5, 0.6, 0.7, 0.8], repo_id="repo_B")) == 1
+
+    def test_large_repository_deletion_preserves_other_repos(self, tmp_path: Path):
+        store = ChromaVectorStore(persist_dir=tmp_path / "chroma_large", collection_name="test_large_col")
+
+        large_count = 2500
+        large_chunks = [
+            make_sample_chunk(
+                "large_repo",
+                f"pkg/mod_{i // 100}.py",
+                f"def fn_{i}(): return {i}",
+                symbol_name=f"fn_{i}",
+                start_line=(i % 100) + 1,
+                end_line=(i % 100) + 2,
+                idx=i,
+            )
+            for i in range(large_count)
+        ]
+        large_embs = [[0.1, 0.2, 0.3, 0.4] for _ in range(large_count)]
+
+        intact_count = 25
+        intact_chunks = [
+            make_sample_chunk("intact_repo", f"keep_{i}.py", f"def keep_{i}(): pass", idx=i)
+            for i in range(intact_count)
+        ]
+        intact_embs = [[0.8, 0.7, 0.6, 0.5] for _ in range(intact_count)]
+
+        store.upsert_chunks(large_chunks, large_embs)
+        store.upsert_chunks(intact_chunks, intact_embs)
+
+        assert store.count("large_repo") == large_count
+        assert store.count("intact_repo") == intact_count
+
+        deleted = store.delete_repo("large_repo")
+
+        assert deleted == large_count
+        assert store.count("large_repo") == 0
+        assert store.get_existing_chunk_ids("large_repo") == set()
+        assert store.query([0.1, 0.2, 0.3, 0.4], repo_id="large_repo") == []
+        assert store.count("intact_repo") == intact_count
+        intact_hits = store.query([0.8, 0.7, 0.6, 0.5], repo_id="intact_repo", top_k=5)
+        assert len(intact_hits) == 5
+        assert all(hit.repo_id == "intact_repo" for hit in intact_hits)
+
+    def test_large_repository_deletion_bounded_batch_fallback_and_adaptive_split(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        store = ChromaVectorStore(persist_dir=tmp_path / "chroma_batch", collection_name="test_batch_col")
+
+        target_count = 1200
+        target_chunks = [
+            make_sample_chunk("batch_repo", f"f_{i}.py", f"x = {i}", idx=i)
+            for i in range(target_count)
+        ]
+        other_chunks = [
+            make_sample_chunk("other_repo", f"o_{i}.py", f"y = {i}", idx=i)
+            for i in range(10)
+        ]
+
+        store.upsert_chunks(target_chunks, [[0.2, 0.2, 0.2, 0.2] for _ in target_chunks])
+        store.upsert_chunks(other_chunks, [[0.9, 0.9, 0.9, 0.9] for _ in other_chunks])
+
+        real_delete = store._collection.delete
+        observed_id_batches: list[int] = []
+
+        def _guarded_delete(*, ids=None, where=None, where_document=None, limit=None):
+            if where is not None:
+                raise RuntimeError("Execution failed on sql: too many SQL variables")
+            if ids is not None:
+                assert len(ids) <= DEFAULT_DELETE_BATCH_SIZE
+                observed_id_batches.append(len(ids))
+                if len(ids) > 200:
+                    raise RuntimeError("too many SQL variables")
+            return real_delete(ids=ids, where=where, where_document=where_document, limit=limit)
+
+        monkeypatch.setattr(store._collection, "delete", _guarded_delete)
+
+        deleted = store.delete_repo("batch_repo")
+
+        assert deleted == target_count
+        assert observed_id_batches
+        assert max(observed_id_batches) <= DEFAULT_DELETE_BATCH_SIZE
+        assert any(size <= 200 for size in observed_id_batches)
+        assert store.count("batch_repo") == 0
+        assert store.count("other_repo") == 10
+
+    def test_delete_missing_repo_returns_zero_without_affecting_other_repos(self, tmp_path: Path):
+        store = ChromaVectorStore(persist_dir=tmp_path / "chroma_missing", collection_name="test_missing_col")
+
+        # Empty collection case
+        assert store.delete_repo("missing_repo") == 0
+
+        chunks = [make_sample_chunk("existing_repo", "app.py", "print(1)", idx=0)]
+        store.upsert_chunks(chunks, [[0.1, 0.2, 0.3, 0.4]])
+
+        # Non-empty collection, missing repo_id
+        assert store.delete_repo("missing_repo") == 0
+        assert store.count("existing_repo") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -503,10 +602,12 @@ class TestHybridSearch:
         assert "cache_col:r2" not in keys
         assert keys == ["cache_col:r3", "cache_col:r1", "cache_col:r4"]
 
-    def test_semantic_mode_and_chat_request_backward_compatibility(self, monkeypatch):
+    def test_semantic_mode_and_chat_request_backward_compatibility(self, monkeypatch, create_test_user):
         from unittest.mock import MagicMock
         from app.routers.chat import chat_endpoint
         from app.schemas import ChatRequest, ChatResponse
+
+        user, _, _ = create_test_user(owned_repos=["r1"])
 
         class FakeEmbedder:
             def embed_query(self, q: str) -> list[float]:
@@ -547,11 +648,11 @@ class TestHybridSearch:
         )
         monkeypatch.setattr("app.routers.chat.get_rag_service", lambda: mock_rag)
 
-        out1 = chat_endpoint(req_legacy)
+        out1 = chat_endpoint(req_legacy, current_user=user)
         assert out1.answer == "ok"
 
         req_hybrid = ChatRequest(repo_id="r1", question="What is sem?", search_mode="hybrid")
-        out2 = chat_endpoint(req_hybrid)
+        out2 = chat_endpoint(req_hybrid, current_user=user)
         assert out2.answer == "ok"
 
     def test_same_count_content_update_invalidates_bm25_cache(self, tmp_path: Path):
