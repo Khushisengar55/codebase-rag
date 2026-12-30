@@ -38,9 +38,7 @@
         },
         "/app/.venv/bin/pip install --no-cache-dir --upgrade pip",
         "/app/.venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch",
-        "/app/.venv/bin/python -c \"import torch; print('torch==' + str(torch.__version__))\" > /tmp/torch-constraint.txt",
-        "/app/.venv/bin/pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -c /tmp/torch-constraint.txt -r requirements.txt",
-        "rm -f /tmp/torch-constraint.txt"
+        "/app/.venv/bin/pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt"
       ]
     }
   },
